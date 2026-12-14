@@ -175,6 +175,78 @@ namespace nmos
             return model.wait_for(lock, bst::chrono::seconds(nmos::fields::immediate_activation_max(model.settings)), immediate_activation_not_pending{ model, id_type });
         }
 
+        bool is_connection_resource_busy(const nmos::node_model& model, const std::pair<nmos::id, nmos::type>& id_type)
+        {
+            return model.busy_connection_resources.end() != model.busy_connection_resources.find(id_type);
+        }
+
+        struct connection_resource_not_busy
+        {
+            const nmos::node_model& model;
+            std::pair<nmos::id, nmos::type> id_type;
+
+            inline bool operator()() const
+            {
+                return model.shutdown || !is_connection_resource_busy(model, id_type);
+            }
+        };
+
+        bool wait_connection_resource_not_busy(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type)
+        {
+            return model.wait_for(lock, bst::chrono::seconds(nmos::fields::immediate_activation_max(model.settings)), connection_resource_not_busy{ model, id_type });
+        }
+
+        bool wait_immediate_activation_not_pending_and_not_busy(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type)
+        {
+            const immediate_activation_not_pending not_pending{ model, id_type };
+            const connection_resource_not_busy not_busy{ model, id_type };
+            return model.wait_for(lock, bst::chrono::seconds(nmos::fields::immediate_activation_max(model.settings)), [&] { return not_pending() && not_busy(); });
+        }
+
+        connection_resource_busy_guard::connection_resource_busy_guard(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type)
+            : model(model)
+            , lock(lock)
+            , id_type(id_type)
+            , released(false)
+        {
+            // lock.owns_lock() must be true initially
+            if (!model.busy_connection_resources.insert(id_type).second)
+            {
+                throw std::logic_error("connection resource is already busy");
+            }
+        }
+
+        connection_resource_busy_guard::~connection_resource_busy_guard()
+        {
+            if (released) return;
+
+            try
+            {
+                // the lock may have been released for a callback, and not taken back, e.g. because the callback threw an exception
+                const bool relock = !lock.owns_lock();
+                if (relock) lock.lock();
+                release();
+                if (relock) lock.unlock();
+            }
+            catch (...)
+            {
+                // taking or releasing the lock failed; there is nothing more that can be done here
+            }
+        }
+
+        void connection_resource_busy_guard::release()
+        {
+            // lock.owns_lock() must be true
+            if (released) return;
+
+            model.busy_connection_resources.erase(id_type);
+            ++model.busy_connection_resources_released;
+            released = true;
+
+            // this is especially important to unblock requests in details::wait_connection_resource_not_busy, etc.
+            model.notify();
+        }
+
         // wait for the staged activation of the specified resource to have changed
         // or for the resource to have vanished (unexpected!)
         // or for the server to be shut down
