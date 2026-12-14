@@ -24,6 +24,9 @@ namespace nmos
     // (the /target endpoint is only required to support RTP transport, other transport types use the Connection API)
     node_api_target_handler make_node_api_target_handler(nmos::node_model& model, load_ca_certificates_handler load_ca_certificates, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, nmos::experimental::get_authorization_bearer_token_handler get_authorization_bearer_token);
 
+    // the patch validator is called with or without the model lock, as specified, see nmos::connection_callback_locking
+    node_api_target_handler make_node_api_target_handler(nmos::node_model& model, load_ca_certificates_handler load_ca_certificates, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, nmos::experimental::get_authorization_bearer_token_handler get_authorization_bearer_token, connection_callback_locking locking);
+
     inline node_api_target_handler make_node_api_target_handler(nmos::node_model& model, load_ca_certificates_handler load_ca_certificates, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged)
     {
         return make_node_api_target_handler(model, std::move(load_ca_certificates), std::move(parse_transport_file), std::move(validate_merged), {});

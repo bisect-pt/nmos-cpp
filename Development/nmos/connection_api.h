@@ -2,6 +2,7 @@
 #define NMOS_CONNECTION_API_H
 
 #include "cpprest/api_router.h"
+#include "nmos/connection_activation.h" // for nmos::connection_callback_locking
 #include "nmos/id.h"
 
 namespace slog
@@ -31,6 +32,8 @@ namespace nmos
         // a connection_resource_patch_validator can be used to perform any final validation of the specified merged /staged value for the specified (IS-04/IS-05) resource/connection_resource
         // that cannot be expressed by the schemas or /constraints endpoint
         // it may throw web::json::json_exception, which will be mapped to a 400 Bad Request status code with NMOS error "debug" information including the exception message
+        // with nmos::connection_callback_locking::without_model_lock, it is called without the model lock, with copies of the resources,
+        // and may wait; if it reads the model, it must take the model lock itself, see nmos::connection_callback_locking
         typedef std::function<void(const nmos::resource& resource, const nmos::resource& connection_resource, const web::json::value& endpoint_staged, slog::base_gate& gate)> connection_resource_patch_validator;
     }
 
@@ -38,6 +41,9 @@ namespace nmos
 
     // callbacks from this function are called with the model locked, and may read but should not write directly to the model
     web::http::experimental::listener::api_router make_connection_api(nmos::node_model& model, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, web::http::experimental::listener::route_handler validate_authorization, slog::base_gate& gate);
+
+    // callbacks from this function are called with or without the model lock, as specified, see nmos::connection_callback_locking
+    web::http::experimental::listener::api_router make_connection_api(nmos::node_model& model, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, web::http::experimental::listener::route_handler validate_authorization, connection_callback_locking locking, slog::base_gate& gate);
 
     inline web::http::experimental::listener::api_router make_connection_api(nmos::node_model& model, transport_file_parser parse_transport_file, slog::base_gate& gate)
     {
@@ -52,6 +58,7 @@ namespace nmos
     {
         std::pair<utility::string_t, utility::string_t> get_transport_type_data(const web::json::value& transport_file);
         void handle_connection_resource_patch(web::http::http_response res, nmos::node_model& model, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, const web::json::value& patch, transport_file_parser parse_transport_file, connection_resource_patch_validator validate_merged, slog::base_gate& gate);
+        void handle_connection_resource_patch(web::http::http_response res, nmos::node_model& model, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, const web::json::value& patch, transport_file_parser parse_transport_file, connection_resource_patch_validator validate_merged, connection_callback_locking locking, slog::base_gate& gate);
         void handle_connection_resource_transportfile(web::http::http_response res, const nmos::node_model& model, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, const utility::string_t& accept, slog::base_gate& gate);
     }
 

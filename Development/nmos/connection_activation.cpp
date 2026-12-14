@@ -11,6 +11,11 @@ namespace nmos
 {
     void connection_activation_thread(nmos::node_model& model, connection_resource_auto_resolver resolve_auto, connection_sender_transportfile_setter set_transportfile, connection_activation_handler connection_activated, control_protocol_connection_activation_handler monitor_connection_activated, slog::base_gate& gate)
     {
+        connection_activation_thread(model, std::move(resolve_auto), std::move(set_transportfile), std::move(connection_activated), std::move(monitor_connection_activated), connection_callback_locking::with_model_lock, gate);
+    }
+
+    void connection_activation_thread(nmos::node_model& model, connection_resource_auto_resolver resolve_auto, connection_sender_transportfile_setter set_transportfile, connection_activation_handler connection_activated, control_protocol_connection_activation_handler monitor_connection_activated, connection_callback_locking /*locking*/, slog::base_gate& gate)
+    {
         auto lock = model.write_lock(); // in order to update the resources
 
         auto most_recent_update = nmos::tai_min();
