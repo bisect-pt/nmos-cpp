@@ -9,38 +9,50 @@
 
 namespace nmos
 {
-    void connection_activation_thread(nmos::node_model& model, connection_resource_auto_resolver resolve_auto, connection_sender_transportfile_setter set_transportfile, connection_activation_handler connection_activated, control_protocol_connection_activation_handler monitor_connection_activated, slog::base_gate& gate)
+    namespace
     {
-        connection_activation_thread(model, std::move(resolve_auto), std::move(set_transportfile), std::move(connection_activated), std::move(monitor_connection_activated), connection_callback_locking::with_model_lock, gate);
-    }
-
-    void connection_activation_thread(nmos::node_model& model, connection_resource_auto_resolver resolve_auto, connection_sender_transportfile_setter set_transportfile, connection_activation_handler connection_activated, control_protocol_connection_activation_handler monitor_connection_activated, connection_callback_locking /*locking*/, slog::base_gate& gate)
-    {
-        auto lock = model.write_lock(); // in order to update the resources
-
-        auto most_recent_update = nmos::tai_min();
-        auto earliest_scheduled_activation = (nmos::tai_clock::time_point::max)();
-
-        for (;;)
+        // log the exception being handled, which was thrown during the activation of the specified resource
+        void log_connection_activation_exception(const std::pair<nmos::id, nmos::type>& id_type, slog::base_gate& gate)
         {
-            // wait for the thread to be interrupted because there may be new scheduled activations, or immediate activations to process
-            // or because the server is being shut down
-            // or because it's time for the next scheduled activation
-            model.wait_until(lock, earliest_scheduled_activation, [&] { return model.shutdown || most_recent_update < nmos::most_recent_update(model.connection_resources); });
-            if (model.shutdown) break;
+            // try-catch based on the exception handler in nmos::add_api_finally_handler
+            try
+            {
+                throw;
+            }
+            catch (const web::json::json_exception& e)
+            {
+                slog::log<slog::severities::error>(gate, SLOG_FLF) << "JSON error for " << id_type << " during activation: " << e.what();
+            }
+            catch (const std::runtime_error& e)
+            {
+                slog::log<slog::severities::error>(gate, SLOG_FLF) << "Implementation error for " << id_type << " during activation: " << e.what();
+            }
+            catch (const std::logic_error& e)
+            {
+                slog::log<slog::severities::error>(gate, SLOG_FLF) << "Implementation error for " << id_type << " during activation: " << e.what();
+            }
+            catch (const std::exception& e)
+            {
+                slog::log<slog::severities::error>(gate, SLOG_FLF) << "Unexpected exception for " << id_type << " during activation: " << e.what();
+            }
+            catch (...)
+            {
+                slog::log<slog::severities::severe>(gate, SLOG_FLF) << "Unexpected unknown exception for " << id_type << " during activation";
+            }
+        }
 
+        // Go through all connection resources, least recently updated first, to process the due activations, i.e. any immediate activations,
+        // and any scheduled activations whose requested_time has passed, and to identify the next scheduled activation
+        // activate(resource, id_type) is called for each due activation, and may modify that resource, but no other
+        // returns the time of the next scheduled activation, or the maximum time point if there is none (the model lock must be held)
+        template <typename Activate>
+        nmos::tai_clock::time_point for_each_due_connection_activation(nmos::node_model& model, Activate activate, slog::base_gate& gate)
+        {
             auto& by_updated = model.connection_resources.get<nmos::tags::updated>();
-
-            // go through all connection resources
-            // process any immediate activations
-            // process any scheduled activations whose requested_time has passed
-            // identify the next scheduled activation
 
             const auto now = nmos::tai_clock::now();
 
-            earliest_scheduled_activation = (nmos::tai_clock::time_point::max)();
-
-            bool notify = false;
+            auto earliest_scheduled_activation = (nmos::tai_clock::time_point::max)();
 
             // since modify reorders the resource in this index, use for_each_reversed
             detail::for_each_reversed(by_updated.begin(), by_updated.end(), [&](const nmos::resource& resource)
@@ -92,6 +104,48 @@ namespace nmos
                     return;
                 }
 
+                activate(resource, id_type);
+            });
+
+            if ((nmos::tai_clock::time_point::max)() != earliest_scheduled_activation)
+            {
+                slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Next scheduled activation is at " << nmos::make_version(nmos::tai_from_time_point(earliest_scheduled_activation))
+                    << " in about " << std::fixed << std::setprecision(3) << bst::chrono::duration_cast<bst::chrono::duration<double>>(earliest_scheduled_activation - now).count() << " seconds time";
+            }
+
+            return earliest_scheduled_activation;
+        }
+    }
+
+    void connection_activation_thread(nmos::node_model& model, connection_resource_auto_resolver resolve_auto, connection_sender_transportfile_setter set_transportfile, connection_activation_handler connection_activated, control_protocol_connection_activation_handler monitor_connection_activated, slog::base_gate& gate)
+    {
+        connection_activation_thread(model, std::move(resolve_auto), std::move(set_transportfile), std::move(connection_activated), std::move(monitor_connection_activated), connection_callback_locking::with_model_lock, gate);
+    }
+
+    void connection_activation_thread(nmos::node_model& model, connection_resource_auto_resolver resolve_auto, connection_sender_transportfile_setter set_transportfile, connection_activation_handler connection_activated, control_protocol_connection_activation_handler monitor_connection_activated, connection_callback_locking /*locking*/, slog::base_gate& gate)
+    {
+        auto lock = model.write_lock(); // in order to update the resources
+
+        auto most_recent_update = nmos::tai_min();
+        auto earliest_scheduled_activation = (nmos::tai_clock::time_point::max)();
+
+        for (;;)
+        {
+            // wait for the thread to be interrupted because there may be new scheduled activations, or immediate activations to process
+            // or because the server is being shut down
+            // or because it's time for the next scheduled activation
+            model.wait_until(lock, earliest_scheduled_activation, [&] { return model.shutdown || most_recent_update < nmos::most_recent_update(model.connection_resources); });
+            if (model.shutdown) break;
+
+            // go through all connection resources
+            // process any immediate activations
+            // process any scheduled activations whose requested_time has passed
+            // identify the next scheduled activation
+
+            bool notify = false;
+
+            earliest_scheduled_activation = for_each_due_connection_activation(model, [&](const nmos::resource& resource, const std::pair<nmos::id, nmos::type>& id_type)
+            {
                 const auto activation_time = nmos::tai_now();
 
                 bool active = false;
@@ -103,31 +157,7 @@ namespace nmos
                 // after an exception; for immediate activations this will cause a 500 Internal Error status code to be returned
                 const auto handle_connection_activation_exception = [&](const std::pair<nmos::id, nmos::type>& id_type)
                 {
-                    // try-catch based on the exception handler in nmos::add_api_finally_handler
-                    try
-                    {
-                        throw;
-                    }
-                    catch (const web::json::json_exception& e)
-                    {
-                        slog::log<slog::severities::error>(gate, SLOG_FLF) << "JSON error for " << id_type << " during activation: " << e.what();
-                    }
-                    catch (const std::runtime_error& e)
-                    {
-                        slog::log<slog::severities::error>(gate, SLOG_FLF) << "Implementation error for " << id_type << " during activation: " << e.what();
-                    }
-                    catch (const std::logic_error& e)
-                    {
-                        slog::log<slog::severities::error>(gate, SLOG_FLF) << "Implementation error for " << id_type << " during activation: " << e.what();
-                    }
-                    catch (const std::exception& e)
-                    {
-                        slog::log<slog::severities::error>(gate, SLOG_FLF) << "Unexpected exception for " << id_type << " during activation: " << e.what();
-                    }
-                    catch (...)
-                    {
-                        slog::log<slog::severities::severe>(gate, SLOG_FLF) << "Unexpected unknown exception for " << id_type << " during activation";
-                    }
+                    log_connection_activation_exception(id_type, gate);
 
                     nmos::modify_resource(model.connection_resources, id_type.first, [&](nmos::resource& connection_resource)
                     {
@@ -200,13 +230,7 @@ namespace nmos
                 }
 
                 notify = true;
-            });
-
-            if ((nmos::tai_clock::time_point::max)() != earliest_scheduled_activation)
-            {
-                slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Next scheduled activation is at " << nmos::make_version(nmos::tai_from_time_point(earliest_scheduled_activation))
-                    << " in about " << std::fixed << std::setprecision(3) << bst::chrono::duration_cast<bst::chrono::duration<double>>(earliest_scheduled_activation - now).count() << " seconds time";
-            }
+            }, gate);
 
             if (notify)
             {
