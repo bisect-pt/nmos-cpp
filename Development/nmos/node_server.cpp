@@ -42,6 +42,14 @@ namespace nmos
 
             nmos::server node_server{ node_model };
 
+            // When the IS-05 callbacks are called without the model lock, a request may still be calling one when the server is closed,
+            // so count the requests in progress, for close() to wait for them
+            // see nmos::connection_callback_locking
+            if (nmos::connection_callback_locking::without_model_lock == node_implementation.connection_callbacks_locking)
+            {
+                node_server.requests_in_progress = std::make_shared<nmos::requests_in_progress>();
+            }
+
             // Set up the APIs, assigning them to the configured ports
 
             const auto server_secure = nmos::experimental::fields::server_secure(node_model.settings);
@@ -115,7 +123,7 @@ namespace nmos
                 const auto& host = !api_router.first.first.empty() ? api_router.first.first : !server_address.empty() ? server_address : web::http::experimental::listener::host_wildcard;
                 // map the configured client port to the server port on which to listen
                 // hmm, this should probably also take account of the address
-                node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, nmos::experimental::server_port(api_router.first.second, node_model.settings), api_router.second, http_config, hsts, gate));
+                node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, nmos::experimental::server_port(api_router.first.second, node_model.settings), api_router.second, http_config, hsts, node_server.requests_in_progress, gate));
             }
 
             // Set up the handlers for each WebSocket API port

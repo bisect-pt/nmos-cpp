@@ -224,11 +224,11 @@ int main(int argc, char* argv[])
                         node_server.http_listeners.erase(listener);
                     }
                     found->second.mount({}, api_router.second);
-                    node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, port, found->second, http_config, hsts, gate));
+                    node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, port, found->second, http_config, hsts, node_server.requests_in_progress, gate));
                 }
                 else
                 {
-                    node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, port, api_router.second, http_config, hsts, gate));
+                    node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, port, api_router.second, http_config, hsts, node_server.requests_in_progress, gate));
                 }
             }
         }

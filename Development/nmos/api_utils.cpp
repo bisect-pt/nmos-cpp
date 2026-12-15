@@ -15,6 +15,7 @@
 #include "nmos/media_type.h"
 #include "nmos/model.h"
 #include "nmos/scope.h"
+#include "nmos/server.h" // for nmos::requests_in_progress
 #include "nmos/slog.h"
 #include "nmos/type.h"
 #include "nmos/version.h"
@@ -739,10 +740,15 @@ namespace nmos
     }
 
     // modify the specified API to handle all requests (including CORS preflight requests via "OPTIONS") and attach it to the specified listener
-    void support_api(web::http::experimental::listener::http_listener& listener, web::http::experimental::listener::api_router api_, const bst::optional<web::http::experimental::hsts>& hsts, slog::base_gate& gate)
+    void support_api(web::http::experimental::listener::http_listener& listener, web::http::experimental::listener::api_router api, const bst::optional<web::http::experimental::hsts>& hsts, slog::base_gate& gate)
     {
-        add_api_finally_handler(api_, hsts, gate);
-        auto api = [api_, &gate](web::http::http_request req) mutable
+        support_api(listener, api, hsts, {}, gate);
+    }
+
+    // make the handler that is attached to a listener to pass each request to the specified API, which must already have the 'finally' handler
+    std::function<void(web::http::http_request)> details::make_api_listener_handler(web::http::experimental::listener::api_router api_, std::shared_ptr<nmos::requests_in_progress> requests, slog::base_gate& gate)
+    {
+        return [api_, requests, &gate](web::http::http_request req) mutable
         {
             // hmm, in Windows, the boost version of the time_point::now sometimes returns the same value after a small time increment.
             // This issue does not seem to happen in the std::chrono implementation.
@@ -759,8 +765,57 @@ namespace nmos
                 << stash_request_uri(req.request_uri())
                 << stash_http_version(req.http_version())
                 << "Received request";
-            api_(req);
+
+            if (!requests)
+            {
+                api_(req);
+                return;
+            }
+
+            // count the request until the API has finished with it, i.e. after the 'finally' handler has sent the response,
+            // rather than only until the route handlers have, so that the server's close() can wait for it
+            requests->begin();
+
+            web::http::http_response res;
+            pplx::task<bool> handled;
+            try
+            {
+                handled = api_(req, res, {}, {});
+            }
+            catch (...)
+            {
+                handled = pplx::task_from_exception<bool>(std::current_exception());
+            }
+
+            handled.then([req, res, requests](pplx::task<bool> finally) mutable
+            {
+                try
+                {
+                    // as web::http::experimental::listener::api_router::operator()(web::http::http_request)
+                    if (finally.get())
+                    {
+                        if (web::http::empty_status_code == res.status_code())
+                        {
+                            res.set_status_code(web::http::status_codes::NotFound);
+                        }
+                        req.reply(res);
+                    }
+                }
+                catch (...)
+                {
+                    // the API has finished with the request in any case
+                }
+
+                requests->end();
+            });
         };
+    }
+
+    // modify the specified API to handle all requests (including CORS preflight requests via "OPTIONS") and attach it to the specified listener
+    void support_api(web::http::experimental::listener::http_listener& listener, web::http::experimental::listener::api_router api_, const bst::optional<web::http::experimental::hsts>& hsts, std::shared_ptr<nmos::requests_in_progress> requests, slog::base_gate& gate)
+    {
+        add_api_finally_handler(api_, hsts, gate);
+        auto api = details::make_api_listener_handler(api_, std::move(requests), gate);
         listener.support(api);
         listener.support(web::http::methods::OPTIONS, api); // to handle CORS preflight requests
         listener.support(web::http::methods::HEAD, [api](web::http::http_request req) mutable // to handle HEAD requests
@@ -783,8 +838,15 @@ namespace nmos
     // (including CORS preflight requests via "OPTIONS")
     web::http::experimental::listener::http_listener make_api_listener(bool secure, const utility::string_t& host_address, int port, web::http::experimental::listener::api_router api, web::http::experimental::listener::http_listener_config config, const bst::optional<web::http::experimental::hsts>& hsts, slog::base_gate& gate)
     {
+        return make_api_listener(secure, host_address, port, api, std::move(config), hsts, {}, gate);
+    }
+
+    // construct an http_listener on the specified address and port, modifying the specified API to handle all requests
+    // (including CORS preflight requests via "OPTIONS"), and counting each request with the specified requests_in_progress, if not null
+    web::http::experimental::listener::http_listener make_api_listener(bool secure, const utility::string_t& host_address, int port, web::http::experimental::listener::api_router api, web::http::experimental::listener::http_listener_config config, const bst::optional<web::http::experimental::hsts>& hsts, std::shared_ptr<nmos::requests_in_progress> requests, slog::base_gate& gate)
+    {
         web::http::experimental::listener::http_listener api_listener(web::http::experimental::listener::make_listener_uri(secure, host_address, port), std::move(config));
-        nmos::support_api(api_listener, api, secure ? hsts : bst::optional<web::http::experimental::hsts>{}, gate);
+        nmos::support_api(api_listener, api, secure ? hsts : bst::optional<web::http::experimental::hsts>{}, std::move(requests), gate);
         return api_listener;
     }
 

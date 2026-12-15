@@ -620,9 +620,9 @@ namespace nmos
         };
 
         // Prevent changes to already-scheduled activations and in-flight immediate activations of the specified IS-05 resource
-        // waits while an immediate activation requested by another request is in flight, which releases and reacquires the model lock
-        // (the model lock must be held)
-        staged_activation_check check_staged_activation(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type, const nmos::resource& resource, details::activation_state patch_state, const nmos::tai& request_time, connection_resource_patch_response& rejection, slog::base_gate& gate)
+        // waits while an immediate activation requested by another request is in flight (and, with nmos::connection_callback_locking::without_model_lock,
+        // while the resource is busy), which releases and reacquires the model lock (the model lock must be held)
+        staged_activation_check check_staged_activation(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type, const nmos::resource& resource, details::activation_state patch_state, const nmos::tai& request_time, connection_callback_locking locking, connection_resource_patch_response& rejection, slog::base_gate& gate)
         {
             using namespace web::http::experimental::listener::api_router_using_declarations;
 
@@ -656,7 +656,10 @@ namespace nmos
 
                 // "If an API implementation receives a new PATCH request to the /staged resource while an activation is in progress it SHOULD block the request until the previous activation is complete."
                 // See https://specs.amwa.tv/is-05/releases/v1.1.0/docs/4.0._Behaviour.html#in-progress-activations
-                if (!details::wait_immediate_activation_not_pending(model, lock, id_type) || model.shutdown)
+                const bool completed = connection_callback_locking::without_model_lock == locking
+                    ? details::wait_immediate_activation_not_pending_and_not_busy(model, lock, id_type)
+                    : details::wait_immediate_activation_not_pending(model, lock, id_type);
+                if (!completed || model.shutdown)
                 {
                     slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending immediate activation";
 
@@ -668,6 +671,136 @@ namespace nmos
             }
 
             return staged_activation_check::proceed;
+        }
+
+        // the number of times a PATCH is merged and validated again, because the resource changed while it was being validated, before giving up
+        const int max_connection_resource_patch_validations = 3;
+
+        // Implementation of PATCH /staged when the patch validator is called without the model lock
+        // (see nmos::connection_callback_locking::without_model_lock)
+        //
+        // While the validator runs, the resource is marked busy (see nmos::details::connection_resource_busy_guard), and the model
+        // lock is released, so that requests for other resources are served. Another PATCH of the same resource waits until it is
+        // no longer busy. A GET of its /staged endpoint does not wait, and returns the /staged endpoint as it is, i.e. without this
+        // patch, until it is written.
+        //
+        // The patch is merged and validated against the constraints under the model lock, as above. When the lock is taken back,
+        // the resource is found again. If it has vanished, the response is 500 Internal Error, as for an in-flight immediate activation.
+        // If it has changed in the meantime (e.g. a scheduled activation, or the resource was removed and added again), the patch is
+        // merged and validated again from the resource as it is now, a limited number of times.
+        connection_resource_patch_response handle_connection_resource_patch_without_model_lock(nmos::node_model& model, nmos::write_lock& lock, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, const web::json::value& patch, const nmos::tai& request_time, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, slog::base_gate& gate)
+        {
+            using namespace web::http::experimental::listener::api_router_using_declarations;
+
+            // lock.owns_lock() must be true initially, and is true on return, or when an exception is thrown
+            auto& resources = model.connection_resources;
+
+            // Validate JSON syntax according to the schema
+            details::validate_staged_core(version, id_type.second, patch);
+
+            const auto patch_state = details::get_activation_state(nmos::fields::activation(patch));
+
+            for (int validations = 0;;)
+            {
+                // once shutdown has been initiated, e.g. while this request or an earlier item of the same bulk request was waiting,
+                // call no more callbacks, so that closing the server waits no longer than necessary for this request
+                if (model.shutdown)
+                {
+                    slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to shutdown";
+
+                    return details::make_connection_resource_patch_error_response(status_codes::InternalError);
+                }
+
+                // after waiting or validating without the model lock, must find the resources again!
+                auto resource = resources.end();
+                auto matching_resource = model.node_resources.end();
+                connection_resource_patch_response rejection;
+                if (!find_connection_resource_patch_target(model, version, id_type, resource, matching_resource, rejection))
+                {
+                    return rejection;
+                }
+
+                // Wait while a callback runs for this resource without the model lock, for another PATCH or an activation
+
+                if (details::is_connection_resource_busy(model, id_type))
+                {
+                    if (!details::wait_connection_resource_not_busy(model, lock, id_type) || model.shutdown)
+                    {
+                        slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a callback in progress";
+
+                        return details::make_connection_resource_patch_error_response(status_codes::InternalError);
+                    }
+                    continue;
+                }
+
+                // Prevent changes to already-scheduled activations and in-flight immediate activations
+
+                const auto check = check_staged_activation(model, lock, id_type, *resource, patch_state, request_time, connection_callback_locking::without_model_lock, rejection, gate);
+                if (staged_activation_check::rejected == check)
+                {
+                    return rejection;
+                }
+                else if (staged_activation_check::waited == check)
+                {
+                    // check everything again, since waiting releases and reacquires the lock
+                    continue;
+                }
+
+                auto merged = merge_connection_resource_patch(*matching_resource, *resource, patch, request_time, parse_transport_file, gate);
+
+                if (!validate_merged)
+                {
+                    return stage_connection_resource_patch(resources, id_type, merged, patch_state, gate);
+                }
+
+                // Perform any final validation, without the model lock
+
+                // references into the model are invalid once the lock is released, so the validator is given copies
+                const nmos::resource matching_resource_copy = *matching_resource;
+                const nmos::resource resource_copy = *resource;
+                const auto updated = resource->updated;
+
+                details::connection_resource_busy_guard busy(model, lock, id_type);
+                ++validations;
+
+                slog::log<slog::severities::too_much_info>(gate, SLOG_FLF) << "Validating PATCH request for " << id_type << " without the model lock";
+
+                lock.unlock();
+                try
+                {
+                    validate_merged(matching_resource_copy, resource_copy, merged, gate);
+                }
+                catch (...)
+                {
+                    lock.lock();
+                    throw;
+                }
+                lock.lock();
+
+                resource = find_resource(resources, id_type);
+                if (resources.end() == resource)
+                {
+                    // since this has happened while the patch was being validated, the response is 500 Internal Error rather than 404 Not Found
+                    throw std::logic_error("resource vanished while the patch was being validated");
+                }
+
+                if (resource->updated != updated)
+                {
+                    busy.release();
+
+                    if (max_connection_resource_patch_validations <= validations)
+                    {
+                        throw std::logic_error("resource changed while the patch was being validated, too many times");
+                    }
+
+                    slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Validating PATCH request for " << id_type << " again, since the resource changed while the patch was being validated";
+                    continue;
+                }
+
+                // Finally, update the staged endpoint, then remove the busy mark
+
+                return stage_connection_resource_patch(resources, id_type, merged, patch_state, gate);
+            }
         }
 
         // Basic theory of implementation of PATCH /staged
@@ -715,9 +848,14 @@ namespace nmos
         // By the time we reacquire the model lock anything may have happened, but we can identify with the above whether to send
         // a success response or an error, and in the success case, release the 'per-resource lock' by updating the staged
         // activation mode, requested_time and activation_time.
-        connection_resource_patch_response handle_connection_resource_patch(nmos::node_model& model, nmos::write_lock& lock, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, const web::json::value& patch, const nmos::tai& request_time, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, connection_callback_locking /*locking*/, slog::base_gate& gate)
+        connection_resource_patch_response handle_connection_resource_patch(nmos::node_model& model, nmos::write_lock& lock, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, const web::json::value& patch, const nmos::tai& request_time, transport_file_parser parse_transport_file, details::connection_resource_patch_validator validate_merged, connection_callback_locking locking, slog::base_gate& gate)
         {
             using namespace web::http::experimental::listener::api_router_using_declarations;
+
+            if (connection_callback_locking::without_model_lock == locking)
+            {
+                return handle_connection_resource_patch_without_model_lock(model, lock, version, id_type, patch, request_time, std::move(parse_transport_file), std::move(validate_merged), gate);
+            }
 
             // lock.owns_lock() must be true initially
             auto& resources = model.connection_resources;
@@ -737,7 +875,7 @@ namespace nmos
 
             // Prevent changes to already-scheduled activations and in-flight immediate activations
 
-            const auto check = check_staged_activation(model, lock, id_type, *resource, patch_state, request_time, rejection, gate);
+            const auto check = check_staged_activation(model, lock, id_type, *resource, patch_state, request_time, connection_callback_locking::with_model_lock, rejection, gate);
             if (staged_activation_check::rejected == check)
             {
                 return rejection;
