@@ -74,6 +74,14 @@
     // this can trigger the Stream Compatibility behaviour thread to deactivate the active sender when its status has changed to active_constraints_violation
     //"simulate_sender_volatile_activity": false,
 
+    // connection_callbacks_without_model_lock: controls whether the IS-05 patch validator, auto resolver and transport file setter
+    // are called without the model lock (true) or with it (false, default)
+    //"connection_callbacks_without_model_lock": true,
+
+    // connection_callbacks_delay: a delay in milliseconds in the IS-05 patch validator and auto resolver, which simulates
+    // an implementation whose callbacks wait, e.g. for another process (0, default, for none)
+    //"connection_callbacks_delay": 5000,
+
     // Configuration settings and defaults for logging
 
     // error_log [registry, node]: filename for the error log or an empty string to write to stderr
