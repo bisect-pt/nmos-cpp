@@ -47,7 +47,7 @@ namespace
         };
 
         const nmos::node_model& model;
-        nmos::id blocked_id;
+        nmos::id blocked_id; // may be changed before the first request
 
         std::mutex mutex;
         std::condition_variable condition;
@@ -128,6 +128,10 @@ namespace
         blocking_validator validator{ model, a };
         web::http::experimental::listener::api_router api;
 
+        // when set, the auto resolver throws, so that activations fail
+        std::atomic<bool> fail_activation{ false };
+        std::thread activation_thread;
+
         explicit test_node(nmos::connection_callback_locking locking)
         {
             nmos::insert_node_default_settings(model.settings);
@@ -152,6 +156,34 @@ namespace
             // unblock any request that is still waiting, before the model is destroyed
             validator.release();
             model.controlled_shutdown();
+            if (activation_thread.joinable()) activation_thread.join();
+        }
+
+        void start_activation_thread(nmos::connection_callback_locking locking)
+        {
+            activation_thread = std::thread([this, locking]
+            {
+                nmos::connection_activation_thread(model, [this](const nmos::resource&, const nmos::resource&, value&)
+                {
+                    if (fail_activation) throw std::runtime_error("activation failed");
+                }, [](const nmos::resource&, const nmos::resource&, value&) {}, {}, {}, locking, gate);
+            });
+        }
+
+        response bulk(const value& body)
+        {
+            web::http::http_request req(web::http::methods::POST);
+            req.set_request_uri(U("/x-nmos/connection/v1.1/bulk/receivers"));
+            req.set_body(body);
+            web::http::http_response res;
+            api(req, res, {}, {}).wait();
+            const auto code = res.status_code();
+            return{ code, res.extract_json(true).get() };
+        }
+
+        std::future<response> bulk_async(const value& body)
+        {
+            return std::async(std::launch::async, [this, body] { return bulk(body); });
         }
 
         response request(const web::http::method& method, const nmos::id& id, const value& body = value::null())
@@ -288,6 +320,11 @@ namespace
             return send_async(connection_api, method, U("/x-nmos/connection/v1.1/single/receivers/") + id + U("/staged"), body);
         }
 
+        std::future<response> bulk_async(const value& body)
+        {
+            return send_async(connection_api, web::http::methods::POST, U("/x-nmos/connection/v1.1/bulk/receivers"), body);
+        }
+
         std::future<response> target_async(const nmos::id& id, const value& sender)
         {
             return send_async(node_api, web::http::methods::PUT, U("/x-nmos/node/v1.3/receivers/") + id + U("/target"), sender);
@@ -302,6 +339,20 @@ namespace
 
     const auto enable = value_of({ { nmos::fields::master_enable, true } });
     const auto disable = value_of({ { nmos::fields::master_enable, false } });
+    const auto activate_immediate = value_of({ { nmos::fields::activation, value_of({ { nmos::fields::mode, U("activate_immediate") } }) } });
+
+    value bulk_item(const nmos::id& id, const value& params)
+    {
+        return value_of({ { nmos::fields::id, id }, { nmos::fields::params, params } });
+    }
+
+    // the status codes of the items of a bulk response
+    std::vector<int> codes(const response& res)
+    {
+        std::vector<int> result;
+        for (const auto& item : res.body.as_array()) result.push_back(item.at(U("code")).as_integer());
+        return result;
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////
@@ -476,6 +527,40 @@ BST_TEST_CASE(testNodeApiTargetWithoutModelLock)
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionApiBulkWithoutModelLock)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+
+    const auto unknown = nmos::make_id();
+    auto bulk = node.bulk_async(value_of({ bulk_item(node.a, enable), bulk_item(node.b, enable), bulk_item(unknown, enable) }));
+
+    // while the first item is validated, the model lock is released, so requests for other receivers complete at once
+    BST_REQUIRE(node.validator.wait_for_calls(node.a, 1));
+    BST_REQUIRE(!node.validator.get_calls_for(node.a).at(0).model_locked);
+
+    auto get_b = node.request_async(web::http::methods::GET, node.b);
+    BST_REQUIRE(ready_within(get_b, at_once));
+    const auto got_b = get_b.get();
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, got_b.code);
+    BST_REQUIRE(!nmos::fields::master_enable(got_b.body));
+
+    node.validator.release();
+
+    // each item is validated, and has its own result
+    BST_REQUIRE(ready_within(bulk, at_once));
+    const auto bulked = bulk.get();
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, bulked.code);
+    BST_REQUIRE((std::vector<int>{ 200, 200, 404 }) == codes(bulked));
+    BST_REQUIRE_EQUAL(1, node.validator.get_calls_for(node.a).size());
+    BST_REQUIRE_EQUAL(1, node.validator.get_calls_for(node.b).size());
+
+    const auto staged_a = node.staged(node.a);
+    const auto staged_b = node.staged(node.b);
+    BST_REQUIRE(nmos::fields::master_enable(staged_a));
+    BST_REQUIRE(nmos::fields::master_enable(staged_b));
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
 BST_TEST_CASE(testConnectionApiPatchWithoutModelLockShutdown)
 {
     closing_node node(nmos::connection_callback_locking::without_model_lock);
@@ -497,6 +582,32 @@ BST_TEST_CASE(testConnectionApiPatchWithoutModelLockShutdown)
     BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a.get().code);
 
     // nothing has used the gate since then
+    BST_REQUIRE_EQUAL(0, node.gate.get_uses_after_close());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionApiBulkWithoutModelLockShutdown)
+{
+    closing_node node(nmos::connection_callback_locking::without_model_lock);
+
+    // the patch validator of the first item, receiver A, blocks, without the model lock
+    auto bulk = node.bulk_async(value_of({ bulk_item(node.a, enable), bulk_item(node.b, enable) }));
+    BST_REQUIRE(node.validator.wait_for_calls(node.a, 1));
+
+    // closing the server waits for the request
+    auto close = node.close_async();
+    BST_REQUIRE(!ready_within(close, a_while));
+
+    node.validator.release();
+
+    BST_REQUIRE(ready_within(close, at_once));
+    BST_REQUIRE(ready_within(bulk, at_once));
+
+    // the item that was being validated is staged, but the later item is rejected, without calling the validator
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, bulk.get().code);
+    BST_REQUIRE(node.validator.get_calls_for(node.b).empty());
+
+    // nothing has used the gate since the server was closed
     BST_REQUIRE_EQUAL(0, node.gate.get_uses_after_close());
 }
 
@@ -523,4 +634,52 @@ BST_TEST_CASE(testNodeApiTargetWithoutModelLockShutdown)
 
     // nothing has used the gate since then
     BST_REQUIRE_EQUAL(0, node.gate.get_uses_after_close());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionApiBulkSameIdTwice)
+{
+    for (const auto locking : { nmos::connection_callback_locking::with_model_lock, nmos::connection_callback_locking::without_model_lock })
+    {
+        test_node node(locking);
+        node.validator.release();
+        node.start_activation_thread(locking);
+
+        // an immediate activation, then another item for the same receiver, in the same bulk request
+        const auto bulked = node.bulk(value_of({ bulk_item(node.a, activate_immediate), bulk_item(node.a, enable) }));
+        BST_REQUIRE_EQUAL(web::http::status_codes::OK, bulked.code);
+        BST_REQUIRE((std::vector<int>{ 200, 400 }) == codes(bulked));
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionApiBulkSameIdTwiceAfterFailedActivation)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.fail_activation = true;
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    // the validator of the second item blocks, so that the immediate activation of the first item
+    // is processed, and fails, before the third item, for the same receiver as the first, is handled
+    node.validator.blocked_id = node.b;
+    auto bulk = node.bulk_async(value_of({ bulk_item(node.a, activate_immediate), bulk_item(node.b, enable), bulk_item(node.a, enable) }));
+    BST_REQUIRE(node.validator.wait_for_calls(node.b, 1));
+
+    // wait for the failed activation to clear the pending immediate activation of receiver A
+    bool activation_failed = false;
+    for (int i = 0; i < 50 && !activation_failed; ++i)
+    {
+        activation_failed = nmos::fields::mode(nmos::fields::activation(node.staged(node.a))).is_null();
+        if (!activation_failed) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    BST_REQUIRE(activation_failed);
+
+    node.validator.release();
+
+    // the third item is still identified as the same receiver as the first
+    BST_REQUIRE(ready_within(bulk, at_once));
+    const auto bulked = bulk.get();
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, bulked.code);
+    BST_REQUIRE((std::vector<int>{ 500, 200, 400 }) == codes(bulked));
+    BST_REQUIRE_EQUAL(1, node.validator.get_calls_for(node.a).size());
 }

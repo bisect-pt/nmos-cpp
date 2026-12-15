@@ -1,5 +1,6 @@
 #include "nmos/connection_api.h"
 
+#include <set>
 #include <boost/range/join.hpp>
 #include <boost/range/adaptor/filtered.hpp>
 #include "cpprest/http_utils.h"
@@ -1323,19 +1324,41 @@ namespace nmos
                     }
                 };
 
+                // With nmos::connection_callback_locking::without_model_lock, the model lock is released while each item is validated,
+                // so an immediate activation requested by an earlier item may be processed, or may fail, before a later item is handled.
+                // The pending immediate activation in the /staged endpoint therefore cannot be relied on to identify an earlier item
+                // for the same Sender or Receiver ID (see details::handle_connection_resource_patch), so those IDs are recorded here.
+                std::set<nmos::id> immediate_activation_ids;
+
                 for (auto& patch : patches)
                 {
                     const auto id = nmos::fields::id(patch);
 
                     details::connection_resource_patch_response result;
 
-                    try
+                    if (connection_callback_locking::without_model_lock == locking && immediate_activation_ids.end() != immediate_activation_ids.find(id))
                     {
-                        result = details::handle_connection_resource_patch(model, lock, version, { id, type }, patch[nmos::fields::params], request_time, parse_transport_file, validate_merged, locking, gate);
+                        // "If a 'bulk' request includes multiple sets of parameters for the same Sender or Receiver ID the behaviour is defined by the implementation."
+                        // See https://specs.amwa.tv/is-05/releases/v1.0.2/docs/4.0._Behaviour.html#salvo-operation
+                        slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << std::make_pair(id, type) << " due to a pending immediate activation from the same bulk request";
+
+                        result = details::make_connection_resource_patch_error_response(status_codes::BadRequest);
                     }
-                    catch (...)
+                    else
                     {
-                        result = handle_connection_resource_exception({ id, type });
+                        try
+                        {
+                            result = details::handle_connection_resource_patch(model, lock, version, { id, type }, patch[nmos::fields::params], request_time, parse_transport_file, validate_merged, locking, gate);
+                        }
+                        catch (...)
+                        {
+                            result = handle_connection_resource_exception({ id, type });
+                        }
+
+                        if (web::http::is_success_status_code(result.first) && details::immediate_activation_pending == details::get_activation_state(nmos::fields::activation(result.second)))
+                        {
+                            immediate_activation_ids.insert(id);
+                        }
                     }
 
                     results.push_back(result);
