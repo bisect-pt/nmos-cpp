@@ -50,14 +50,18 @@ namespace nmos
 
     // a connection_resource_auto_resolver overwrites every instance of "auto" in the specified transport_params array for the specified (IS-04/IS-05) sender/connection_sender or receiver/connection_receiver
     // it may throw e.g. web::json::json_exception or std::runtime_error, which will prevent activation and for immediate activations cause a 500 Internal Error status code to be returned
+    // with nmos::connection_callback_locking::without_model_lock, it is called without the model lock, with copies of the resources, and may wait
     typedef std::function<void(const nmos::resource& resource, const nmos::resource& connection_resource, web::json::value& transport_params)> connection_resource_auto_resolver;
 
     // a connection_sender_transportfile_setter updates the specified /transportfile endpoint for the specified (IS-04/IS-05) sender/connection_sender
     // this callback should not throw exceptions, as the active transport parameters will already have been changed and those changes will not be rolled back
+    // with nmos::connection_callback_locking::without_model_lock, it is called without the model lock, with copies of the resources, and may wait;
+    // it is called before the active transport parameters are changed in the model, so an exception prevents activation, like one from the auto resolver
     typedef std::function<void(const nmos::resource& sender, const nmos::resource& connection_sender, web::json::value& endpoint_transportfile)> connection_sender_transportfile_setter;
 
     // a connection_activation_handler is a notification that the active parameters for the specified (IS-04/IS-05) sender/connection_sender or receiver/connection_receiver have changed
     // this callback should not throw exceptions, as the active transport parameters will already have been changed and those changes will not be rolled back
+    // it is always called with the model lock held, after the active transport parameters have been changed in the model
     typedef std::function<void(const nmos::resource& resource, const nmos::resource& connection_resource)> connection_activation_handler;
 
     // a control_protocol_connection_activation_handler is a notification that the active parameters for the specified (IS-05) sender/connection_sender or receiver/connection_receiver have changed

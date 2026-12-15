@@ -7,6 +7,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 #include "boost/iostreams/device/null.hpp"
@@ -33,6 +34,86 @@ namespace
     const auto at_once = std::chrono::seconds(2);
     // long enough to be confident that a request that should wait is waiting
     const auto a_while = std::chrono::milliseconds(300);
+
+    // check from another thread whether the model lock is held (by the calling thread)
+    bool is_model_locked(const nmos::node_model& model)
+    {
+        return !std::async(std::launch::async, [&model]
+        {
+            if (!model.mutex.try_lock_shared()) return false;
+            model.mutex.unlock_shared();
+            return true;
+        }).get();
+    }
+
+    // an auto resolver that blocks for the specified resources until the test releases it, or throws for the specified resources,
+    // and records the resources it was called for, and whether the model lock was held
+    struct blocking_resolver
+    {
+        struct call
+        {
+            nmos::id id;
+            bool model_locked;
+        };
+
+        const nmos::node_model& model;
+        std::set<nmos::id> blocked_ids; // may be changed before the first activation
+        std::set<nmos::id> failed_ids; // likewise
+
+        std::mutex mutex;
+        std::condition_variable condition;
+        bool released = false;
+        std::vector<call> calls;
+
+        explicit blocking_resolver(const nmos::node_model& model)
+            : model(model)
+        {}
+
+        void operator()(const nmos::resource& resource, const nmos::resource&, value&)
+        {
+            const bool model_locked = is_model_locked(model);
+
+            std::unique_lock<std::mutex> lock(mutex);
+            calls.push_back({ resource.id, model_locked });
+            condition.notify_all();
+
+            if (blocked_ids.end() != blocked_ids.find(resource.id))
+            {
+                // safety net, so that a failing test does not hang
+                condition.wait_for(lock, std::chrono::seconds(10), [this] { return released; });
+            }
+            if (failed_ids.end() != failed_ids.find(resource.id))
+            {
+                throw std::runtime_error("auto cannot be resolved");
+            }
+        }
+
+        bool wait_for_calls(const nmos::id& id, size_t count)
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            return condition.wait_for(lock, std::chrono::seconds(5), [&] { return count <= calls_for(id).size(); });
+        }
+
+        std::vector<call> calls_for(const nmos::id& id) const
+        {
+            std::vector<call> result;
+            for (const auto& c : calls) if (id == c.id) result.push_back(c);
+            return result;
+        }
+
+        std::vector<call> get_calls_for(const nmos::id& id)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return calls_for(id);
+        }
+
+        void release()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+            condition.notify_all();
+        }
+    };
 
     // a patch validator that blocks for one receiver until the test releases it
     // and records what it was called with, and whether the model lock was held
@@ -61,13 +142,7 @@ namespace
 
         void operator()(const nmos::resource& resource, const nmos::resource& connection_resource, const value& endpoint_staged, slog::base_gate&)
         {
-            // check from another thread whether the model lock is held (by this one)
-            const bool model_locked = !std::async(std::launch::async, [this]
-            {
-                if (!model.mutex.try_lock_shared()) return false;
-                model.mutex.unlock_shared();
-                return true;
-            }).get();
+            const bool model_locked = is_model_locked(model);
 
             std::unique_lock<std::mutex> lock(mutex);
             calls.push_back({ resource.id, endpoint_staged, nmos::fields::endpoint_staged(connection_resource.data), model_locked });
@@ -114,7 +189,7 @@ namespace
         value body;
     };
 
-    // a node with two IS-04/IS-05 RTP receivers, and its Connection API
+    // a node with two IS-04/IS-05 RTP receivers and an RTP sender, and its Connection API
     struct test_node
     {
         boost::iostreams::stream<boost::iostreams::null_sink> null_ostream{ boost::iostreams::null_sink() };
@@ -124,12 +199,16 @@ namespace
         nmos::node_model model;
         const nmos::id a = nmos::make_id();
         const nmos::id b = nmos::make_id();
+        const nmos::id sender = nmos::make_id();
 
         blocking_validator validator{ model, a };
+        blocking_resolver resolver{ model };
         web::http::experimental::listener::api_router api;
 
         // when set, the auto resolver throws, so that activations fail
         std::atomic<bool> fail_activation{ false };
+        // when set, the transport file setter throws
+        std::atomic<bool> fail_transportfile{ false };
         std::thread activation_thread;
 
         explicit test_node(nmos::connection_callback_locking locking)
@@ -143,6 +222,8 @@ namespace
                 nmos::insert_resource(model.node_resources, nmos::make_receiver(id, device_id, nmos::transports::rtp, {}, model.settings));
                 nmos::insert_resource(model.connection_resources, nmos::make_connection_rtp_receiver(id, false));
             }
+            nmos::insert_resource(model.node_resources, nmos::make_sender(sender, nmos::make_id(), nmos::transports::rtp, device_id, {}, {}, model.settings));
+            nmos::insert_resource(model.connection_resources, nmos::make_connection_rtp_sender(sender, false));
 
             api = nmos::make_connection_api(model, &nmos::parse_rtp_transport_file, [this](const nmos::resource& resource, const nmos::resource& connection_resource, const value& endpoint_staged, slog::base_gate& gate)
             {
@@ -155,6 +236,7 @@ namespace
         {
             // unblock any request that is still waiting, before the model is destroyed
             validator.release();
+            resolver.release();
             model.controlled_shutdown();
             if (activation_thread.joinable()) activation_thread.join();
         }
@@ -163,10 +245,15 @@ namespace
         {
             activation_thread = std::thread([this, locking]
             {
-                nmos::connection_activation_thread(model, [this](const nmos::resource&, const nmos::resource&, value&)
+                nmos::connection_activation_thread(model, [this](const nmos::resource& resource, const nmos::resource& connection_resource, value& transport_params)
                 {
                     if (fail_activation) throw std::runtime_error("activation failed");
-                }, [](const nmos::resource&, const nmos::resource&, value&) {}, {}, {}, locking, gate);
+                    resolver(resource, connection_resource, transport_params);
+                }, [this](const nmos::resource&, const nmos::resource&, value& endpoint_transportfile)
+                {
+                    if (fail_transportfile) throw std::runtime_error("transport file cannot be made");
+                    endpoint_transportfile = value_of({ { nmos::fields::transportfile_data, U("v=0") }, { nmos::fields::transportfile_type, U("application/sdp") } });
+                }, {}, {}, locking, gate);
             });
         }
 
@@ -188,8 +275,13 @@ namespace
 
         response request(const web::http::method& method, const nmos::id& id, const value& body = value::null())
         {
+            return request_path(method, utility::string_t(U("/single/")) + (sender == id ? U("senders/") : U("receivers/")) + id + U("/staged"), body);
+        }
+
+        response request_path(const web::http::method& method, const utility::string_t& path, const value& body)
+        {
             web::http::http_request req(method);
-            req.set_request_uri(U("/x-nmos/connection/v1.1/single/receivers/") + id + U("/staged"));
+            req.set_request_uri(U("/x-nmos/connection/v1.1") + path);
             if (!body.is_null()) req.set_body(body);
             web::http::http_response res;
             api(req, res, {}, {}).wait();
@@ -205,7 +297,39 @@ namespace
         value staged(const nmos::id& id)
         {
             auto lock = model.read_lock();
-            return nmos::fields::endpoint_staged(nmos::find_resource(model.connection_resources, { id, nmos::types::receiver })->data);
+            return nmos::fields::endpoint_staged(nmos::find_resource(model.connection_resources, { id, sender == id ? nmos::types::sender : nmos::types::receiver })->data);
+        }
+
+        value active(const nmos::id& id)
+        {
+            auto lock = model.read_lock();
+            return nmos::fields::endpoint_active(nmos::find_resource(model.connection_resources, { id, sender == id ? nmos::types::sender : nmos::types::receiver })->data);
+        }
+
+        bool busy()
+        {
+            auto lock = model.read_lock();
+            return !model.busy_connection_resources.empty();
+        }
+
+        // wait for every running activation to end
+        bool wait_not_busy()
+        {
+            auto lock = model.read_lock();
+            return model.wait_for(lock, bst::chrono::seconds(5), [this] { return model.busy_connection_resources.empty(); });
+        }
+
+        void set_immediate_activation_max(int seconds)
+        {
+            auto lock = model.write_lock();
+            model.settings[nmos::fields::immediate_activation_max] = value::number(seconds);
+        }
+
+        bool has_abandoned_activation(const nmos::id& id)
+        {
+            auto lock = model.read_lock();
+            const std::pair<nmos::id, nmos::type> id_type{ id, sender == id ? nmos::types::sender : nmos::types::receiver };
+            return model.abandoned_immediate_activations.end() != model.abandoned_immediate_activations.find(id_type);
         }
     };
 
@@ -242,6 +366,7 @@ namespace
         const nmos::id b = nmos::make_id();
 
         blocking_validator validator{ *model, a };
+        blocking_resolver resolver{ *model };
         nmos::server server{ *model };
 
         // the handlers that the listeners of the Connection API and the Node API call for each request
@@ -277,7 +402,10 @@ namespace
 
             server.thread_functions.push_back([this, locking]
             {
-                nmos::connection_activation_thread(*model, [](const nmos::resource&, const nmos::resource&, value&) {}, {}, {}, {}, locking, gate);
+                nmos::connection_activation_thread(*model, [this](const nmos::resource& resource, const nmos::resource& connection_resource, value& transport_params)
+                {
+                    resolver(resource, connection_resource, transport_params);
+                }, {}, {}, {}, locking, gate);
             });
             server.open().wait();
         }
@@ -286,6 +414,7 @@ namespace
         {
             // unblock any request that is still waiting, and close the server if the test has not
             validator.release();
+            resolver.release();
             if (model) server.close().wait();
         }
 
@@ -331,6 +460,17 @@ namespace
         }
     };
 
+    // the debug information of an error response
+    utility::string_t debug(const response& res)
+    {
+        return res.body.at(U("debug")).as_string();
+    }
+
+    bool is_enabled(const value& endpoint)
+    {
+        return nmos::fields::master_enable(endpoint);
+    }
+
     template <typename Future>
     bool ready_within(Future& future, std::chrono::milliseconds duration)
     {
@@ -340,6 +480,10 @@ namespace
     const auto enable = value_of({ { nmos::fields::master_enable, true } });
     const auto disable = value_of({ { nmos::fields::master_enable, false } });
     const auto activate_immediate = value_of({ { nmos::fields::activation, value_of({ { nmos::fields::mode, U("activate_immediate") } }) } });
+    const auto enable_immediate = value_of({ { nmos::fields::master_enable, true }, { nmos::fields::activation, value_of({ { nmos::fields::mode, U("activate_immediate") } }) } });
+    const auto disable_immediate = value_of({ { nmos::fields::master_enable, false }, { nmos::fields::activation, value_of({ { nmos::fields::mode, U("activate_immediate") } }) } });
+    // a scheduled activation, 200 ms after the request
+    const auto enable_scheduled = value_of({ { nmos::fields::master_enable, true }, { nmos::fields::activation, value_of({ { nmos::fields::mode, U("activate_scheduled_relative") }, { nmos::fields::requested_time, U("0:200000000") } }) } });
 
     value bulk_item(const nmos::id& id, const value& params)
     {
@@ -682,4 +826,305 @@ BST_TEST_CASE(testConnectionApiBulkSameIdTwiceAfterFailedActivation)
     BST_REQUIRE_EQUAL(web::http::status_codes::OK, bulked.code);
     BST_REQUIRE((std::vector<int>{ 500, 200, 400 }) == codes(bulked));
     BST_REQUIRE_EQUAL(1, node.validator.get_calls_for(node.a).size());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockImmediate)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a };
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    // the auto resolver of receiver A blocks, without the model lock
+    auto patch_a = node.request_async(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE(node.resolver.wait_for_calls(node.a, 1));
+    BST_REQUIRE(!node.resolver.get_calls_for(node.a).at(0).model_locked);
+
+    // requests for receiver B complete at once
+    auto get_b = node.request_async(web::http::methods::GET, node.b);
+    BST_REQUIRE(ready_within(get_b, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, get_b.get().code);
+
+    auto patch_b = node.request_async(web::http::methods::PATCH, node.b, enable);
+    BST_REQUIRE(ready_within(patch_b, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_b.get().code);
+
+    // receiver A's /active is still the old one
+    BST_REQUIRE(!is_enabled(node.active(node.a)));
+
+    // a PATCH of receiver A waits until the activation is done
+    auto patch_a_again = node.request_async(web::http::methods::PATCH, node.a, disable);
+    BST_REQUIRE(!ready_within(patch_a_again, a_while));
+    BST_REQUIRE(!ready_within(patch_a, std::chrono::milliseconds(0)));
+
+    node.resolver.release();
+
+    BST_REQUIRE(ready_within(patch_a, at_once));
+    const auto patched_a = patch_a.get();
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patched_a.code);
+    BST_REQUIRE(!nmos::fields::activation_time(nmos::fields::activation(patched_a.body)).is_null());
+    BST_REQUIRE(is_enabled(node.active(node.a)));
+
+    BST_REQUIRE(ready_within(patch_a_again, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a_again.get().code);
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockScheduled)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a };
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    auto scheduled = node.request(web::http::methods::PATCH, node.a, enable_scheduled);
+    BST_REQUIRE_EQUAL(web::http::status_codes::Accepted, scheduled.code);
+
+    // the auto resolver of receiver A blocks, without the model lock, when the scheduled activation is due
+    BST_REQUIRE(node.resolver.wait_for_calls(node.a, 1));
+    BST_REQUIRE(!node.resolver.get_calls_for(node.a).at(0).model_locked);
+
+    // requests for receiver B complete at once
+    auto get_b = node.request_async(web::http::methods::GET, node.b);
+    BST_REQUIRE(ready_within(get_b, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, get_b.get().code);
+
+    auto patch_b = node.request_async(web::http::methods::PATCH, node.b, enable);
+    BST_REQUIRE(ready_within(patch_b, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_b.get().code);
+
+    // a PATCH of receiver A waits until the activation is done (and then is no longer locked by the scheduled activation)
+    auto patch_a = node.request_async(web::http::methods::PATCH, node.a, disable);
+    BST_REQUIRE(!ready_within(patch_a, a_while));
+
+    node.resolver.release();
+
+    BST_REQUIRE(ready_within(patch_a, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a.get().code);
+
+    const auto active_a = node.active(node.a);
+    BST_REQUIRE(nmos::fields::master_enable(active_a));
+    const auto staged_a = node.staged(node.a);
+    BST_REQUIRE(nmos::fields::mode(nmos::fields::activation(staged_a)).is_null());
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockConcurrent)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a, node.b };
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    auto patch_a = node.request_async(web::http::methods::PATCH, node.a, enable_immediate);
+    auto patch_b = node.request_async(web::http::methods::PATCH, node.b, enable_immediate);
+
+    // both activations are in progress at the same time, rather than one after the other
+    BST_REQUIRE(node.resolver.wait_for_calls(node.a, 1));
+    BST_REQUIRE(node.resolver.wait_for_calls(node.b, 1));
+
+    node.resolver.release();
+
+    BST_REQUIRE(ready_within(patch_a, at_once));
+    BST_REQUIRE(ready_within(patch_b, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a.get().code);
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_b.get().code);
+
+    const auto active_a = node.active(node.a);
+    const auto active_b = node.active(node.b);
+    BST_REQUIRE(nmos::fields::master_enable(active_a));
+    BST_REQUIRE(nmos::fields::master_enable(active_b));
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockFailed)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.validator.release();
+    node.resolver.failed_ids = { node.a };
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    const auto active_before = node.active(node.a);
+
+    // "If there is an error condition that means `auto` cannot be resolved, the active transport parameters must not change"
+    const auto patched_a = node.request(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE_EQUAL(web::http::status_codes::InternalError, patched_a.code);
+    BST_REQUIRE_EQUAL(active_before, node.active(node.a));
+
+    const auto staged_a = node.staged(node.a);
+    BST_REQUIRE(nmos::fields::mode(nmos::fields::activation(staged_a)).is_null());
+
+    // and the receiver can be activated again
+    node.resolver.failed_ids.clear();
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, node.request(web::http::methods::PATCH, node.a, enable_immediate).code);
+    BST_REQUIRE(is_enabled(node.active(node.a)));
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockTransportFileFailed)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.validator.release();
+    node.fail_transportfile = true;
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    const auto active_before = node.active(node.sender);
+
+    // without the model lock, the transport file is set before the active transport parameters are changed, so a failure prevents activation
+    const auto patched = node.request(web::http::methods::PATCH, node.sender, enable_immediate);
+    BST_REQUIRE_EQUAL(web::http::status_codes::InternalError, patched.code);
+    BST_REQUIRE_EQUAL(active_before, node.active(node.sender));
+
+    node.fail_transportfile = false;
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, node.request(web::http::methods::PATCH, node.sender, enable_immediate).code);
+    BST_REQUIRE(is_enabled(node.active(node.sender)));
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockAbandoned)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.set_immediate_activation_max(1);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a };
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    const auto active_before = node.active(node.a);
+
+    // the auto resolver of receiver A blocks for longer than immediate_activation_max, so the PATCH stops waiting for the activation
+    const auto patched_a = node.request(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE_EQUAL(web::http::status_codes::InternalError, patched_a.code);
+    BST_REQUIRE_EQUAL(U("timed out waiting for in-flight immediate activation to complete"), debug(patched_a));
+    BST_REQUIRE_EQUAL(active_before, node.active(node.a));
+    BST_REQUIRE(node.busy());
+
+    node.resolver.release();
+    BST_REQUIRE(node.wait_not_busy());
+
+    // the activation ends cleanly nevertheless: /active has the new parameters, which the callbacks applied,
+    // and the staged activation is back to null
+    BST_REQUIRE(is_enabled(node.active(node.a)));
+    const auto staged_activation = nmos::fields::activation(node.staged(node.a));
+    BST_REQUIRE(nmos::fields::mode(staged_activation).is_null());
+    BST_REQUIRE(nmos::fields::requested_time(staged_activation).is_null());
+    BST_REQUIRE(nmos::fields::activation_time(staged_activation).is_null());
+    BST_REQUIRE(!node.has_abandoned_activation(node.a));
+
+    // and receiver A can be activated again at once
+    auto patch_a_again = node.request_async(web::http::methods::PATCH, node.a, disable_immediate);
+    BST_REQUIRE(ready_within(patch_a_again, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a_again.get().code);
+    BST_REQUIRE(!is_enabled(node.active(node.a)));
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockAbandonedFailed)
+{
+    test_node node(nmos::connection_callback_locking::without_model_lock);
+    node.set_immediate_activation_max(1);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a };
+    node.resolver.failed_ids = { node.a };
+    node.start_activation_thread(nmos::connection_callback_locking::without_model_lock);
+
+    const auto active_before = node.active(node.a);
+
+    // the auto resolver of receiver A blocks for longer than immediate_activation_max, then throws
+    const auto patched_a = node.request(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE_EQUAL(web::http::status_codes::InternalError, patched_a.code);
+    BST_REQUIRE_EQUAL(U("timed out waiting for in-flight immediate activation to complete"), debug(patched_a));
+
+    node.resolver.release();
+    BST_REQUIRE(node.wait_not_busy());
+
+    // "If there is an error condition that means `auto` cannot be resolved, the active transport parameters must not change"
+    BST_REQUIRE_EQUAL(active_before, node.active(node.a));
+    const auto staged_activation = nmos::fields::activation(node.staged(node.a));
+    BST_REQUIRE(nmos::fields::mode(staged_activation).is_null());
+    BST_REQUIRE(nmos::fields::requested_time(staged_activation).is_null());
+    BST_REQUIRE(nmos::fields::activation_time(staged_activation).is_null());
+    BST_REQUIRE(!node.has_abandoned_activation(node.a));
+
+    // and receiver A can be activated again at once
+    node.resolver.failed_ids.clear();
+    auto patch_a_again = node.request_async(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE(ready_within(patch_a_again, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a_again.get().code);
+    BST_REQUIRE(is_enabled(node.active(node.a)));
+
+    BST_REQUIRE(!node.busy());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithoutModelLockShutdown)
+{
+    closing_node node(nmos::connection_callback_locking::without_model_lock);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a };
+
+    // the auto resolver of receiver A blocks, without the model lock
+    auto patch_a = node.request_async(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE(node.resolver.wait_for_calls(node.a, 1));
+
+    // a GET of /staged waits for the in-flight immediate activation
+    auto get_a = node.request_async(web::http::methods::GET, node.a);
+    BST_REQUIRE(!ready_within(get_a, a_while));
+
+    // closing the server waits for the activation
+    auto close = node.close_async();
+    BST_REQUIRE(!ready_within(close, a_while));
+
+    node.resolver.release();
+
+    // the activation and the requests end, then the server is closed and the model destroyed, after which nothing may touch the model
+    BST_REQUIRE(ready_within(close, at_once));
+    BST_REQUIRE(ready_within(patch_a, at_once));
+    BST_REQUIRE(ready_within(get_a, at_once));
+
+    // the requests stopped waiting for the activation when the server was closed
+    BST_REQUIRE_EQUAL(web::http::status_codes::InternalError, patch_a.get().code);
+    BST_REQUIRE_EQUAL(web::http::status_codes::InternalError, get_a.get().code);
+
+    // nothing has used the gate since then
+    BST_REQUIRE_EQUAL(0, node.gate.get_uses_after_close());
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testConnectionActivationWithModelLock)
+{
+    test_node node(nmos::connection_callback_locking::with_model_lock);
+    node.validator.release();
+    node.resolver.blocked_ids = { node.a };
+    node.start_activation_thread(nmos::connection_callback_locking::with_model_lock);
+
+    auto patch_a = node.request_async(web::http::methods::PATCH, node.a, enable_immediate);
+    BST_REQUIRE(node.resolver.wait_for_calls(node.a, 1));
+
+    // the auto resolver is called with the model lock held, as before
+    BST_REQUIRE(node.resolver.get_calls_for(node.a).at(0).model_locked);
+
+    // so requests for receiver B wait too
+    auto get_b = node.request_async(web::http::methods::GET, node.b);
+    BST_REQUIRE(!ready_within(get_b, a_while));
+
+    node.resolver.release();
+
+    BST_REQUIRE(ready_within(patch_a, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, patch_a.get().code);
+    BST_REQUIRE(ready_within(get_b, at_once));
+    BST_REQUIRE_EQUAL(web::http::status_codes::OK, get_b.get().code);
+    BST_REQUIRE(is_enabled(node.active(node.a)));
 }

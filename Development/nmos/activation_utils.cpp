@@ -216,6 +216,14 @@ namespace nmos
             }
         }
 
+        connection_resource_busy_guard::connection_resource_busy_guard(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type, nmos::adopt_lock_t)
+            : model(model)
+            , lock(lock)
+            , id_type(id_type)
+            , released(false)
+        {
+        }
+
         connection_resource_busy_guard::~connection_resource_busy_guard()
         {
             if (released) return;
@@ -274,6 +282,14 @@ namespace nmos
             // lock.owns_lock() must be true initially; waiting releases and reacquires the lock
             if (!wait_activation_modified(model, lock, id_type, response_activation) || model.shutdown)
             {
+                // when the activation is still running without the model lock (the resource is busy), record that nobody waits for it now,
+                // so that it returns the staged activation to null itself when it ends, rather than leave it pending
+                // (with the model lock, the activation cannot be running while this thread holds the lock, and no resource is ever busy)
+                if (!model.shutdown && is_connection_resource_busy(model, id_type))
+                {
+                    model.abandoned_immediate_activations[id_type] = response_activation.at(nmos::fields::requested_time);
+                }
+
                 throw std::logic_error("timed out waiting for in-flight immediate activation to complete");
             }
 

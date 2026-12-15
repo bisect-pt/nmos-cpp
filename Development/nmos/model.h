@@ -2,6 +2,7 @@
 #define NMOS_MODEL_H
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <utility>
 #include "nmos/mutex.h"
@@ -106,6 +107,13 @@ namespace nmos
         // incremented each time a resource is removed from busy_connection_resources, so that a thread
         // waiting on the model condition can tell that a resource it skipped may now be processed
         std::uint64_t busy_connection_resources_released = 0;
+
+        // the requested_time of the in-flight immediate activation of each IS-05 sender and receiver whose PATCH request
+        // stopped waiting for it after immediate_activation_max, while the activation was still running without the model lock,
+        // so that the activation itself returns the staged activation to null when it ends
+        // (only recorded when the IS-05 callbacks are called without the model lock)
+        // see nmos::details::handle_immediate_activation_pending
+        std::map<std::pair<nmos::id, nmos::type>, web::json::value> abandoned_immediate_activations;
 
         // IS-07 sources for this node
         // see nmos/events_resources.h

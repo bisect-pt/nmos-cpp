@@ -78,6 +78,8 @@ namespace nmos
         public:
             // the resource must not be busy already, otherwise std::logic_error is thrown
             connection_resource_busy_guard(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type);
+            // take over the mark of a resource that is already busy, e.g. marked by another thread (the lock need not be held)
+            connection_resource_busy_guard(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type, nmos::adopt_lock_t);
             ~connection_resource_busy_guard();
 
             connection_resource_busy_guard(const connection_resource_busy_guard&) = delete;
