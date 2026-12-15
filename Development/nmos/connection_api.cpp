@@ -481,6 +481,195 @@ namespace nmos
             return make_connection_resource_patch_error_response(code, {}, utility::s2us(debug.what()));
         }
 
+        // Merge the specified patch into a copy of the /staged endpoint of the specified (IS-04/IS-05) resource/connection_resource,
+        // and validate it against the constraints (the model lock must be held)
+        web::json::value merge_connection_resource_patch(const nmos::resource& matching_resource, const nmos::resource& resource, const web::json::value& patch, const nmos::tai& request_time, transport_file_parser parse_transport_file, slog::base_gate& gate)
+        {
+            // Merge this patch request into a *copy* of the current staged endpoint
+            // so that the merged parameters can be validated against the constraints
+            // before the current values are overwritten.
+            // On successful staging/activation, this copy will also be used for the response.
+
+            auto merged = nmos::fields::endpoint_staged(resource.data);
+
+            // "In the case where the transport file and transport parameters are updated in the same PATCH request
+            // transport parameters specified in the request object take precedence over those in the transport file."
+            // See https://specs.amwa.tv/is-05/releases/v1.0.0/APIs/ConnectionAPI.html#single_receivers__receiverid__staged_patch
+            // "In all other cases the most recently received PATCH request takes priority."
+            // See https://specs.amwa.tv/is-05/releases/v1.0.0/docs/4.1._Behaviour_-_RTP_Transport_Type.html#interpretation-of-sdp-files
+
+            // First, validate and merge the transport file (this resource must be a receiver)
+            // See https://specs.amwa.tv/is-05/releases/v1.0.0/APIs/ConnectionAPI.html#single_receivers__receiverid__staged_patch
+
+            auto& transport_file = nmos::fields::transport_file(patch);
+            if (!transport_file.is_null() && !transport_file.as_object().empty())
+            {
+                const auto transport_type_data = details::get_transport_type_data(transport_file);
+
+                if (!transport_type_data.first.empty())
+                {
+                    slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Processing transport file";
+
+                    try
+                    {
+                        // Validate and parse the transport file for this receiver
+
+                        const auto transport_file_params = parse_transport_file(matching_resource, resource, transport_type_data.first, transport_type_data.second, gate);
+
+                        // Merge the transport file into the transport parameters
+
+                        auto& transport_params = nmos::fields::transport_params(merged);
+
+                        web::json::merge_patch(transport_params, transport_file_params);
+                    }
+                    catch (const web::json::json_exception& e)
+                    {
+                        throw transport_file_error(e.what());
+                    }
+                    catch (const std::runtime_error& e)
+                    {
+                        throw transport_file_error(e.what());
+                    }
+                }
+            }
+
+            // Second, merge the transport parameters (in fact, all fields, including "sender_id", "master_enabled", etc.)
+
+            web::json::merge_patch(merged, patch);
+
+            // Then, prepare the activation response
+
+            details::merge_activation(merged[nmos::fields::activation], nmos::fields::activation(patch), request_time);
+
+            // Validate merged JSON according to the constraints
+
+            slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Validating staged transport parameters against constraints";
+
+            const nmos::transport transport_subclassification(nmos::fields::transport(matching_resource.data));
+            details::validate_staged_constraints(resource.type, nmos::fields::endpoint_constraints(resource.data), nmos::transport_base(transport_subclassification), merged);
+
+            return merged;
+        }
+
+        // Update the /staged endpoint of the specified IS-05 resource with the merged and validated patch (the model lock must be held)
+        connection_resource_patch_response stage_connection_resource_patch(nmos::resources& resources, const std::pair<nmos::id, nmos::type>& id_type, const web::json::value& merged, details::activation_state patch_state, slog::base_gate& gate)
+        {
+            using namespace web::http::experimental::listener::api_router_using_declarations;
+
+            // Finally, update the staged endpoint
+
+            modify_resource(resources, id_type.first, [&merged](nmos::resource& resource)
+            {
+                resource.data[nmos::fields::version] = web::json::value::string(nmos::make_version());
+
+                nmos::fields::endpoint_staged(resource.data) = merged;
+                // In the case of an immediate activation, this is not yet a valid response
+                // to a 'subsequent' GET request on the staged endpoint; that should be dealt with
+                // by calling details::handle_immediate_activation_pending
+            });
+
+            if (details::staging_only == patch_state)
+                slog::log<slog::severities::too_much_info>(gate, SLOG_FLF) << "Staged endpoint updated for " << id_type;
+            else if (details::activation_not_pending == patch_state)
+                slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Scheduled activation cancelled for " << id_type;
+            else if (details::scheduled_activation_pending == patch_state)
+                slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Scheduled activation requested for " << id_type;
+            else if (details::immediate_activation_pending == patch_state)
+                slog::log<slog::severities::too_much_info>(gate, SLOG_FLF) << "Immediate activation requested for " << id_type;
+
+            // details::notify_connection_resource_patch also needs to be called!
+
+            return{ details::scheduled_activation_pending == patch_state ? status_codes::Accepted : status_codes::OK, merged };
+        }
+
+        // Find the IS-05 resource for PATCH /staged and the matching IS-04 resource, and check that the API version is permitted for them
+        // returns false, and the response, when the request is to be rejected (the model lock must be held)
+        bool find_connection_resource_patch_target(nmos::node_model& model, const nmos::api_version& version, const std::pair<nmos::id, nmos::type>& id_type, nmos::resources::iterator& resource, nmos::resources::iterator& matching_resource, connection_resource_patch_response& rejection)
+        {
+            using namespace web::http::experimental::listener::api_router_using_declarations;
+
+            resource = find_resource(model.connection_resources, id_type);
+            if (model.connection_resources.end() == resource)
+            {
+                rejection = details::make_connection_resource_patch_error_response(status_codes::NotFound);
+                return false;
+            }
+
+            matching_resource = find_resource(model.node_resources, id_type);
+            if (model.node_resources.end() == matching_resource)
+            {
+                throw std::logic_error("matching IS-04 and IS-05 resources not found");
+            }
+
+            if (!nmos::is_connection_api_permitted_downgrade(*matching_resource, *resource, version))
+            {
+                // experimental extension, proposed for v1.1, to distinguish from Not Found
+                rejection = details::make_connection_resource_patch_error_response(status_codes::Conflict, U("Conflict; ") + details::make_permitted_downgrade_error(*resource, version));
+                // hmm, no way to pass the Location header back
+                return false;
+            }
+
+            return true;
+        }
+
+        enum class staged_activation_check
+        {
+            proceed, // the patch may be applied
+            waited, // an in-flight immediate activation has completed, but the model lock was released while waiting, so the resources must be found again
+            rejected // the request is to be rejected
+        };
+
+        // Prevent changes to already-scheduled activations and in-flight immediate activations of the specified IS-05 resource
+        // waits while an immediate activation requested by another request is in flight, which releases and reacquires the model lock
+        // (the model lock must be held)
+        staged_activation_check check_staged_activation(nmos::node_model& model, nmos::write_lock& lock, const std::pair<nmos::id, nmos::type>& id_type, const nmos::resource& resource, details::activation_state patch_state, const nmos::tai& request_time, connection_resource_patch_response& rejection, slog::base_gate& gate)
+        {
+            using namespace web::http::experimental::listener::api_router_using_declarations;
+
+            const auto& staged_activation = nmos::fields::activation(nmos::fields::endpoint_staged(resource.data));
+            const auto staged_state = details::get_activation_state(staged_activation);
+
+            if (details::scheduled_activation_pending == staged_state && details::activation_not_pending != patch_state)
+            {
+                // "When the resource is locked because an activation has been scheduled[, 423 Locked is returned].
+                // A resource may be unlocked by setting `mode` in `activation` to `null`."
+
+                slog::log<slog::severities::warning>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending scheduled activation";
+
+                rejection = details::make_connection_resource_patch_error_response(status_codes::Locked);
+                return staged_activation_check::rejected;
+            }
+            else if (details::immediate_activation_pending == staged_state)
+            {
+                const auto& requested_time_or_null = nmos::fields::requested_time(staged_activation);
+
+                // "If a 'bulk' request includes multiple sets of parameters for the same Sender or Receiver ID the behaviour is defined by the implementation.
+                // In order to maximise interoperability clients are encouraged not to include the same Sender or Receiver ID multiple times in the same 'bulk' request."
+                // See https://specs.amwa.tv/is-05/releases/v1.0.2/docs/4.0._Behaviour.html#salvo-operation
+                if (!requested_time_or_null.is_null() && request_time == web::json::as<nmos::tai>(requested_time_or_null))
+                {
+                    slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending immediate activation from the same bulk request";
+
+                    rejection = details::make_connection_resource_patch_error_response(status_codes::BadRequest);
+                    return staged_activation_check::rejected;
+                }
+
+                // "If an API implementation receives a new PATCH request to the /staged resource while an activation is in progress it SHOULD block the request until the previous activation is complete."
+                // See https://specs.amwa.tv/is-05/releases/v1.1.0/docs/4.0._Behaviour.html#in-progress-activations
+                if (!details::wait_immediate_activation_not_pending(model, lock, id_type) || model.shutdown)
+                {
+                    slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending immediate activation";
+
+                    rejection = details::make_connection_resource_patch_error_response(status_codes::InternalError); // or ServiceUnavailable? probably not NotFound even if that's true after the timeout?
+                    return staged_activation_check::rejected;
+                }
+
+                return staged_activation_check::waited;
+            }
+
+            return staged_activation_check::proceed;
+        }
+
         // Basic theory of implementation of PATCH /staged
         //
         // 1. Reject any patch, other than cancellation, when a scheduled activation is outstanding.
@@ -538,171 +727,47 @@ namespace nmos
 
             const auto patch_state = details::get_activation_state(nmos::fields::activation(patch));
 
-            auto resource = find_resource(resources, id_type);
-            if (resources.end() != resource)
+            auto resource = resources.end();
+            auto matching_resource = model.node_resources.end();
+            connection_resource_patch_response rejection;
+            if (!find_connection_resource_patch_target(model, version, id_type, resource, matching_resource, rejection))
             {
-                auto matching_resource = find_resource(model.node_resources, id_type);
+                return rejection;
+            }
+
+            // Prevent changes to already-scheduled activations and in-flight immediate activations
+
+            const auto check = check_staged_activation(model, lock, id_type, *resource, patch_state, request_time, rejection, gate);
+            if (staged_activation_check::rejected == check)
+            {
+                return rejection;
+            }
+            else if (staged_activation_check::waited == check)
+            {
+                // find resource again just in case, since waiting releases and reacquires the lock
+                resource = find_resource(resources, id_type);
+                if (resources.end() == resource)
+                {
+                    return details::make_connection_resource_patch_error_response(status_codes::NotFound);
+                }
+
+                matching_resource = find_resource(model.node_resources, id_type);
                 if (model.node_resources.end() == matching_resource)
                 {
                     throw std::logic_error("matching IS-04 and IS-05 resources not found");
                 }
-
-                if (nmos::is_connection_api_permitted_downgrade(*matching_resource, *resource, version))
-                {
-                    // Prevent changes to already-scheduled activations and in-flight immediate activations
-
-                    const auto& staged_activation = nmos::fields::activation(nmos::fields::endpoint_staged(resource->data));
-                    const auto staged_state = details::get_activation_state(staged_activation);
-
-                    if (details::scheduled_activation_pending == staged_state && details::activation_not_pending != patch_state)
-                    {
-                        // "When the resource is locked because an activation has been scheduled[, 423 Locked is returned].
-                        // A resource may be unlocked by setting `mode` in `activation` to `null`."
-
-                        slog::log<slog::severities::warning>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending scheduled activation";
-
-                        return details::make_connection_resource_patch_error_response(status_codes::Locked);
-                    }
-                    else if (details::immediate_activation_pending == staged_state)
-                    {
-                        const auto& requested_time_or_null = nmos::fields::requested_time(staged_activation);
-
-                        // "If a 'bulk' request includes multiple sets of parameters for the same Sender or Receiver ID the behaviour is defined by the implementation.
-                        // In order to maximise interoperability clients are encouraged not to include the same Sender or Receiver ID multiple times in the same 'bulk' request."
-                        // See https://specs.amwa.tv/is-05/releases/v1.0.2/docs/4.0._Behaviour.html#salvo-operation
-                        if (!requested_time_or_null.is_null() && request_time == web::json::as<nmos::tai>(requested_time_or_null))
-                        {
-                            slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending immediate activation from the same bulk request";
-
-                            return details::make_connection_resource_patch_error_response(status_codes::BadRequest);
-                        }
-                        // "If an API implementation receives a new PATCH request to the /staged resource while an activation is in progress it SHOULD block the request until the previous activation is complete."
-                        // See https://specs.amwa.tv/is-05/releases/v1.1.0/docs/4.0._Behaviour.html#in-progress-activations
-                        else if (!details::wait_immediate_activation_not_pending(model, lock, id_type) || model.shutdown)
-                        {
-                            slog::log<slog::severities::error>(gate, SLOG_FLF) << "Rejecting PATCH request for " << id_type << " due to a pending immediate activation";
-
-                            return details::make_connection_resource_patch_error_response(status_codes::InternalError); // or ServiceUnavailable? probably not NotFound even if that's true after the timeout?
-                        }
-                        // find resource again just in case, since waiting releases and reacquires the lock
-                        resource = find_resource(resources, id_type);
-                    }
-                }
-                else
-                {
-                    // experimental extension, proposed for v1.1, to distinguish from Not Found
-                    return details::make_connection_resource_patch_error_response(status_codes::Conflict, U("Conflict; ") + details::make_permitted_downgrade_error(*resource, version));
-                    // hmm, no way to pass the Location header back
-                }
             }
 
-            if (resources.end() != resource)
+            auto merged = merge_connection_resource_patch(*matching_resource, *resource, patch, request_time, parse_transport_file, gate);
+
+            // Perform any final validation
+
+            if (validate_merged)
             {
-                auto matching_resource = find_resource(model.node_resources, id_type);
-                if (model.node_resources.end() == matching_resource)
-                {
-                    throw std::logic_error("matching IS-04 and IS-05 resources not found");
-                }
-
-                // Merge this patch request into a *copy* of the current staged endpoint
-                // so that the merged parameters can be validated against the constraints
-                // before the current values are overwritten.
-                // On successful staging/activation, this copy will also be used for the response.
-
-                auto merged = nmos::fields::endpoint_staged(resource->data);
-
-                // "In the case where the transport file and transport parameters are updated in the same PATCH request
-                // transport parameters specified in the request object take precedence over those in the transport file."
-                // See https://specs.amwa.tv/is-05/releases/v1.0.0/APIs/ConnectionAPI.html#single_receivers__receiverid__staged_patch
-                // "In all other cases the most recently received PATCH request takes priority."
-                // See https://specs.amwa.tv/is-05/releases/v1.0.0/docs/4.1._Behaviour_-_RTP_Transport_Type.html#interpretation-of-sdp-files
-
-                // First, validate and merge the transport file (this resource must be a receiver)
-                // See https://specs.amwa.tv/is-05/releases/v1.0.0/APIs/ConnectionAPI.html#single_receivers__receiverid__staged_patch
-
-                auto& transport_file = nmos::fields::transport_file(patch);
-                if (!transport_file.is_null() && !transport_file.as_object().empty())
-                {
-                    const auto transport_type_data = details::get_transport_type_data(transport_file);
-
-                    if (!transport_type_data.first.empty())
-                    {
-                        slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Processing transport file";
-
-                        try
-                        {
-                            // Validate and parse the transport file for this receiver
-
-                            const auto transport_file_params = parse_transport_file(*matching_resource, *resource, transport_type_data.first, transport_type_data.second, gate);
-
-                            // Merge the transport file into the transport parameters
-
-                            auto& transport_params = nmos::fields::transport_params(merged);
-
-                            web::json::merge_patch(transport_params, transport_file_params);
-                        }
-                        catch (const web::json::json_exception& e)
-                        {
-                            throw transport_file_error(e.what());
-                        }
-                        catch (const std::runtime_error& e)
-                        {
-                            throw transport_file_error(e.what());
-                        }
-                    }
-                }
-
-                // Second, merge the transport parameters (in fact, all fields, including "sender_id", "master_enabled", etc.)
-
-                web::json::merge_patch(merged, patch);
-
-                // Then, prepare the activation response
-
-                details::merge_activation(merged[nmos::fields::activation], nmos::fields::activation(patch), request_time);
-
-                // Validate merged JSON according to the constraints
-
-                slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Validating staged transport parameters against constraints";
-
-                const nmos::transport transport_subclassification(nmos::fields::transport(matching_resource->data));
-                details::validate_staged_constraints(resource->type, nmos::fields::endpoint_constraints(resource->data), nmos::transport_base(transport_subclassification), merged);
-
-                // Perform any final validation
-
-                if (validate_merged)
-                {
-                    validate_merged(*matching_resource, *resource, merged, gate);
-                }
-
-                // Finally, update the staged endpoint
-
-                modify_resource(resources, id_type.first, [&merged](nmos::resource& resource)
-                {
-                    resource.data[nmos::fields::version] = web::json::value::string(nmos::make_version());
-
-                    nmos::fields::endpoint_staged(resource.data) = merged;
-                    // In the case of an immediate activation, this is not yet a valid response
-                    // to a 'subsequent' GET request on the staged endpoint; that should be dealt with
-                    // by calling details::handle_immediate_activation_pending
-                });
-
-                if (details::staging_only == patch_state)
-                    slog::log<slog::severities::too_much_info>(gate, SLOG_FLF) << "Staged endpoint updated for " << id_type;
-                else if (details::activation_not_pending == patch_state)
-                    slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Scheduled activation cancelled for " << id_type;
-                else if (details::scheduled_activation_pending == patch_state)
-                    slog::log<slog::severities::more_info>(gate, SLOG_FLF) << "Scheduled activation requested for " << id_type;
-                else if (details::immediate_activation_pending == patch_state)
-                    slog::log<slog::severities::too_much_info>(gate, SLOG_FLF) << "Immediate activation requested for " << id_type;
-
-                // details::notify_connection_resource_patch also needs to be called!
-
-                return{ details::scheduled_activation_pending == patch_state ? status_codes::Accepted : status_codes::OK, std::move(merged) };
+                validate_merged(*matching_resource, *resource, merged, gate);
             }
-            else
-            {
-                return details::make_connection_resource_patch_error_response(status_codes::NotFound);
-            }
+
+            return stage_connection_resource_patch(resources, id_type, merged, patch_state, gate);
         }
 
         void notify_connection_resource_patch(const nmos::node_model& model, slog::base_gate& gate)
