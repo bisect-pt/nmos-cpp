@@ -118,6 +118,10 @@ namespace nmos
             node_implementation& on_get_late_packet_counters(nmos::get_packet_counters_handler get_late_packet_counters) { this->get_late_packet_counters = std::move(get_late_packet_counters); return *this; }
             node_implementation& on_reset_monitor(nmos::reset_monitor_handler reset_monitor) { this->reset_monitor = std::move(reset_monitor); return *this; }
 
+            // call the IS-05 patch validator, auto resolver and transport file setter without the model lock (true), or with it (false, the default)
+            // see nmos::connection_callback_locking
+            node_implementation& on_connection_callbacks_without_model_lock(bool without_model_lock = true) { this->connection_callbacks_locking = without_model_lock ? nmos::connection_callback_locking::without_model_lock : nmos::connection_callback_locking::with_model_lock; return *this; }
+
             // deprecated, use on_validate_connection_resource_patch
             node_implementation& on_validate_merged(nmos::details::connection_resource_patch_validator validate_merged) { return on_validate_connection_resource_patch(std::move(validate_merged)); }
 
@@ -140,6 +144,8 @@ namespace nmos
             nmos::connection_sender_transportfile_setter set_transportfile;
 
             nmos::connection_activation_handler connection_activated;
+
+            nmos::connection_callback_locking connection_callbacks_locking = nmos::connection_callback_locking::with_model_lock;
 
             nmos::details::channelmapping_output_map_validator validate_map;
 

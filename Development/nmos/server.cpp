@@ -3,6 +3,25 @@
 
 namespace nmos
 {
+    void requests_in_progress::begin()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++count;
+    }
+
+    void requests_in_progress::end()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        --count;
+        if (0 == count) condition.notify_all();
+    }
+
+    void requests_in_progress::wait()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        condition.wait(lock, [this] { return 0 == count; });
+    }
+
     server::server(nmos::base_model& model)
         : model(model)
     {}
@@ -94,6 +113,14 @@ namespace nmos
     {
         // Signal shutdown
         model.controlled_shutdown();
+
+        // Wait for the requests in progress, if they are counted, which may have been waiting until shutdown was signalled
+        // and may still be calling callbacks, but which call no further callbacks once shutdown has begun
+
+        if (requests_in_progress)
+        {
+            requests_in_progress->wait();
+        }
 
         // Join all threads
 

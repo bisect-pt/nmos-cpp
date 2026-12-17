@@ -1,6 +1,8 @@
 #include "node_implementation.h"
 
+#include <chrono>
 #include <map>
+#include <thread>
 #include <boost/range/adaptor/filtered.hpp>
 #include <boost/range/adaptor/map.hpp>
 #include <boost/range/adaptor/transformed.hpp>
@@ -153,6 +155,14 @@ namespace impl
         // simulate_sender_volatile_activity: when true sender status will change randomly after activation
         // this can trigger the Stream Compatibility behaviour thread to deactivate the active sender when its status has changed to active_constraints_violation
         const web::json::field_as_bool_or simulate_sender_volatile_activity{ U("simulate_sender_volatile_activity"), false };
+
+        // connection_callbacks_without_model_lock: controls whether the IS-05 patch validator, auto resolver and transport file setter
+        // are called without the model lock (true) or with it (false, default), see nmos::connection_callback_locking
+        const web::json::field_as_bool_or connection_callbacks_without_model_lock{ U("connection_callbacks_without_model_lock"), false };
+
+        // connection_callbacks_delay: a delay in milliseconds in the IS-05 patch validator and auto resolver, which simulates
+        // an implementation whose callbacks wait, e.g. for another process (0, default, for none)
+        const web::json::field_as_integer_or connection_callbacks_delay{ U("connection_callbacks_delay"), 0 };
     }
 
     nmos::interlace_mode get_interlace_mode(const nmos::settings& settings);
@@ -2407,7 +2417,28 @@ nmos::transport_file_parser make_node_implementation_transport_file_parser()
 // Example Connection API callback to perform application-specific validation of the merged /staged endpoint during a PATCH /staged request
 nmos::details::connection_resource_patch_validator make_node_implementation_patch_validator(nmos::node_model& model)
 {
-    return nmos::experimental::make_connection_streamcompatibility_validator(model);
+    auto validate_streamcompatibility = nmos::experimental::make_connection_streamcompatibility_validator(model);
+
+    const auto without_model_lock = impl::fields::connection_callbacks_without_model_lock(model.settings);
+    const auto delay = impl::fields::connection_callbacks_delay(model.settings);
+    if (!without_model_lock && 0 == delay) return validate_streamcompatibility;
+
+    return [&model, validate_streamcompatibility, without_model_lock, delay](const nmos::resource& resource, const nmos::resource& connection_resource, const web::json::value& endpoint_staged, slog::base_gate& gate)
+    {
+        // simulate an implementation that waits, e.g. for another process
+        if (0 < delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+        if (without_model_lock)
+        {
+            // the IS-11 validator reads the model, so it needs the model lock, which is not held when this callback is called
+            auto lock = model.read_lock();
+            validate_streamcompatibility(resource, connection_resource, endpoint_staged, gate);
+        }
+        else
+        {
+            validate_streamcompatibility(resource, connection_resource, endpoint_staged, gate);
+        }
+    };
 }
 
 // Example Connection API activation callback to resolve "auto" values when /staged is transitioned to /active
@@ -3433,6 +3464,31 @@ nmos::experimental::node_implementation make_node_implementation(nmos::node_mode
         ? make_node_implementation_streamcompatibility_effective_edid_setter(model.streamcompatibility_resources, gate)
         : nmos::experimental::details::streamcompatibility_effective_edid_setter{};
 
+    // simulate an implementation whose auto resolver waits, e.g. for another process
+    // (only in the callback called by nmos-cpp, not when node_implementation_thread uses the auto resolver at start up)
+    auto resolve_auto = make_node_implementation_auto_resolver(model.settings);
+    const auto delay = impl::fields::connection_callbacks_delay(model.settings);
+    if (0 < delay)
+    {
+        resolve_auto = [resolve_auto, delay](const nmos::resource& resource, const nmos::resource& connection_resource, web::json::value& transport_params)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+            resolve_auto(resource, connection_resource, transport_params);
+        };
+    }
+
+    // the example transport file setter reads the model, so when it is called without the model lock, it must take the lock itself
+    const auto without_model_lock = impl::fields::connection_callbacks_without_model_lock(model.settings);
+    auto set_transportfile = make_node_implementation_transportfile_setter(model.node_resources, model.settings);
+    if (without_model_lock)
+    {
+        set_transportfile = [&model, set_transportfile](const nmos::resource& sender, const nmos::resource& connection_sender, web::json::value& endpoint_transportfile)
+        {
+            auto lock = model.read_lock();
+            set_transportfile(sender, connection_sender, endpoint_transportfile);
+        };
+    }
+
     return nmos::experimental::node_implementation()
         .on_load_server_certificates(nmos::make_load_server_certificates_handler(model.settings, gate))
         .on_load_dh_param(nmos::make_load_dh_param_handler(model.settings, gate))
@@ -3441,9 +3497,10 @@ nmos::experimental::node_implementation make_node_implementation(nmos::node_mode
         .on_registration_changed(make_node_implementation_registration_handler(gate)) // may be omitted if not required
         .on_parse_transport_file(make_node_implementation_transport_file_parser()) // may be omitted if the default is sufficient
         .on_validate_connection_resource_patch(make_node_implementation_patch_validator(model)) // may be omitted if not required
-        .on_resolve_auto(make_node_implementation_auto_resolver(model.settings))
-        .on_set_transportfile(make_node_implementation_transportfile_setter(model.node_resources, model.settings))
+        .on_resolve_auto(resolve_auto)
+        .on_set_transportfile(set_transportfile)
         .on_connection_activated(make_node_implementation_connection_activation_handler(model, gate))
+        .on_connection_callbacks_without_model_lock(without_model_lock)
         .on_validate_channelmapping_output_map(make_node_implementation_map_validator()) // may be omitted if not required
         .on_channelmapping_activated(make_node_implementation_channelmapping_activation_handler(gate))
         .on_merge_annotation_patch(make_node_implementation_annotation_patch_merger(model.settings, gate)) // may be omitted if not required

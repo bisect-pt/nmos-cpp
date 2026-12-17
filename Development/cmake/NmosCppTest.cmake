@@ -40,12 +40,14 @@ set(NMOS_CPP_TEST_MDNS_TEST_HEADERS
     )
 
 set(NMOS_CPP_TEST_NMOS_TEST_SOURCES
+    nmos/test/activation_utils_test.cpp
     nmos/test/annotation_api_test.cpp
     nmos/test/api_utils_test.cpp
     nmos/test/bcp_008_test.cpp
     nmos/test/capabilities_test.cpp
     nmos/test/channels_test.cpp
     nmos/test/condition_variable_test.cpp
+    nmos/test/connection_api_test.cpp
     nmos/test/connection_resources_test.cpp
     nmos/test/constraints_test.cpp
     nmos/test/configuration_methods_test.cpp

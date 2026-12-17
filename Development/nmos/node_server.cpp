@@ -42,6 +42,14 @@ namespace nmos
 
             nmos::server node_server{ node_model };
 
+            // When the IS-05 callbacks are called without the model lock, a request may still be calling one when the server is closed,
+            // so count the requests in progress, for close() to wait for them
+            // see nmos::connection_callback_locking
+            if (nmos::connection_callback_locking::without_model_lock == node_implementation.connection_callbacks_locking)
+            {
+                node_server.requests_in_progress = std::make_shared<nmos::requests_in_progress>();
+            }
+
             // Set up the APIs, assigning them to the configured ports
 
             const auto server_secure = nmos::experimental::fields::server_secure(node_model.settings);
@@ -62,7 +70,7 @@ namespace nmos
 
             // Configure the Node API
 
-            nmos::node_api_target_handler target_handler = nmos::make_node_api_target_handler(node_model, node_implementation.load_ca_certificates, node_implementation.parse_transport_file, node_implementation.validate_staged, node_implementation.get_authorization_bearer_token);
+            nmos::node_api_target_handler target_handler = nmos::make_node_api_target_handler(node_model, node_implementation.load_ca_certificates, node_implementation.parse_transport_file, node_implementation.validate_staged, node_implementation.get_authorization_bearer_token, node_implementation.connection_callbacks_locking);
             auto validate_authorization = node_implementation.validate_authorization;
             node_server.api_routers[{ {}, nmos::fields::node_port(node_model.settings) }].mount({}, nmos::make_node_api(node_model, target_handler, validate_authorization ? validate_authorization(nmos::experimental::scopes::node) : nullptr, gate));
             node_server.api_routers[{ {}, nmos::experimental::fields::manifest_port(node_model.settings) }].mount({}, nmos::experimental::make_manifest_api(node_model, gate));
@@ -73,7 +81,7 @@ namespace nmos
 
             // Configure the Connection API
 
-            node_server.api_routers[{ {}, nmos::fields::connection_port(node_model.settings) }].mount({}, nmos::make_connection_api(node_model, node_implementation.parse_transport_file, node_implementation.validate_staged, validate_authorization ? validate_authorization(nmos::experimental::scopes::connection) : nullptr, gate));
+            node_server.api_routers[{ {}, nmos::fields::connection_port(node_model.settings) }].mount({}, nmos::make_connection_api(node_model, node_implementation.parse_transport_file, node_implementation.validate_staged, validate_authorization ? validate_authorization(nmos::experimental::scopes::connection) : nullptr, node_implementation.connection_callbacks_locking, gate));
 
             // Configure the Events API
 
@@ -115,7 +123,7 @@ namespace nmos
                 const auto& host = !api_router.first.first.empty() ? api_router.first.first : !server_address.empty() ? server_address : web::http::experimental::listener::host_wildcard;
                 // map the configured client port to the server port on which to listen
                 // hmm, this should probably also take account of the address
-                node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, nmos::experimental::server_port(api_router.first.second, node_model.settings), api_router.second, http_config, hsts, gate));
+                node_server.http_listeners.push_back(nmos::make_api_listener(server_secure, host, nmos::experimental::server_port(api_router.first.second, node_model.settings), api_router.second, http_config, hsts, node_server.requests_in_progress, gate));
             }
 
             // Set up the handlers for each WebSocket API port
@@ -158,6 +166,7 @@ namespace nmos
             auto set_transportfile = node_implementation.set_transportfile;
             auto connection_activated = node_implementation.connection_activated;
             auto monitor_connection_activated = node_implementation.monitor_connection_activated;
+            auto connection_callbacks_locking = node_implementation.connection_callbacks_locking;
             auto channelmapping_activated = node_implementation.channelmapping_activated;
             auto get_authorization_bearer_token = node_implementation.get_authorization_bearer_token;
             auto validate_sender_resources = node_implementation.validate_sender_resources;
@@ -166,7 +175,7 @@ namespace nmos
                 [&, load_ca_certificates, registration_changed, get_authorization_bearer_token] { nmos::node_behaviour_thread(node_model, load_ca_certificates, registration_changed, get_authorization_bearer_token, gate); },
                 [&] { nmos::send_events_ws_messages_thread(events_ws_listener, node_model, events_ws_api.second, gate); },
                 [&] { nmos::erase_expired_events_resources_thread(node_model, gate); },
-                [&, resolve_auto, set_transportfile, connection_activated, monitor_connection_activated] { nmos::connection_activation_thread(node_model, resolve_auto, set_transportfile, connection_activated, monitor_connection_activated, gate); },
+                [&, resolve_auto, set_transportfile, connection_activated, monitor_connection_activated, connection_callbacks_locking] { nmos::connection_activation_thread(node_model, resolve_auto, set_transportfile, connection_activated, monitor_connection_activated, connection_callbacks_locking, gate); },
                 [&, channelmapping_activated] { nmos::channelmapping_activation_thread(node_model, channelmapping_activated, gate); },
                 [&, validate_sender_resources, validate_receiver] { nmos::experimental::streamcompatibility_behaviour_thread(node_model, validate_sender_resources, validate_receiver, gate); }
             });

@@ -1,7 +1,9 @@
 #ifndef NMOS_API_UTILS_H
 #define NMOS_API_UTILS_H
 
+#include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include "bst/optional.h"
 #include "cpprest/api_router.h"
@@ -152,14 +154,29 @@ namespace nmos
     void add_api_finally_handler(web::http::experimental::listener::api_router& api, slog::base_gate& gate);
     void add_api_finally_handler(web::http::experimental::listener::api_router& api, const bst::optional<web::http::experimental::hsts>& hsts, slog::base_gate& gate);
 
+    class requests_in_progress;
+
+    namespace details
+    {
+        // make the handler that is attached to a listener to pass each request to the specified API, which must already have the 'finally' handler
+        // if requests is not null, each request is counted by it until the API has finished with the request, i.e. after the response has been sent
+        std::function<void(web::http::http_request)> make_api_listener_handler(web::http::experimental::listener::api_router api, std::shared_ptr<nmos::requests_in_progress> requests, slog::base_gate& gate);
+    }
+
     // modify the specified API to handle all requests (including CORS preflight requests via "OPTIONS") and attach it to the specified listener
     void support_api(web::http::experimental::listener::http_listener& listener, web::http::experimental::listener::api_router api, slog::base_gate& gate);
     void support_api(web::http::experimental::listener::http_listener& listener, web::http::experimental::listener::api_router api, const bst::optional<web::http::experimental::hsts>& hsts, slog::base_gate& gate);
+    // if requests is not null, each request is counted by it until the API has finished with the request, i.e. after the response has been sent
+    // see nmos::server::requests_in_progress
+    void support_api(web::http::experimental::listener::http_listener& listener, web::http::experimental::listener::api_router api, const bst::optional<web::http::experimental::hsts>& hsts, std::shared_ptr<nmos::requests_in_progress> requests, slog::base_gate& gate);
 
     // construct an http_listener on the specified address and port, modifying the specified API to handle all requests
     // (including CORS preflight requests via "OPTIONS")
     web::http::experimental::listener::http_listener make_api_listener(bool secure, const utility::string_t& host_address, int port, web::http::experimental::listener::api_router api, web::http::experimental::listener::http_listener_config config, slog::base_gate& gate);
     web::http::experimental::listener::http_listener make_api_listener(bool secure, const utility::string_t& host_address, int port, web::http::experimental::listener::api_router api, web::http::experimental::listener::http_listener_config config, const bst::optional<web::http::experimental::hsts>& hsts, slog::base_gate& gate);
+    // if requests is not null, each request is counted by it until the API has finished with the request, i.e. after the response has been sent
+    // see nmos::server::requests_in_progress
+    web::http::experimental::listener::http_listener make_api_listener(bool secure, const utility::string_t& host_address, int port, web::http::experimental::listener::api_router api, web::http::experimental::listener::http_listener_config config, const bst::optional<web::http::experimental::hsts>& hsts, std::shared_ptr<nmos::requests_in_progress> requests, slog::base_gate& gate);
 
     // construct an http_listener on the specified port, modifying the specified API to handle all requests
     // (including CORS preflight requests via "OPTIONS")
