@@ -47,6 +47,21 @@ a=rtpmap:96 H265/90000
 a=fmtp:96 profile-id=2; level-id=120; sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwBdrAk=,; sprop-sps=QgEBAWAAAAMAsAAAAwAAAwBdoAKAgC0WNrkky/AIAAADAAgAAAMBlQ==,; sprop-pps=RAHBcrRiQA==,
 )";
 
+    // An ST 2110-22 or IPMX Sender adds width, height and exactframerate to the RFC 7798 fmtp
+    // Main, level 4.1 (level-id 123), 1920x1080 at 60 fps
+    const std::string test_sdp_frame_rate_and_size = R"(v=0
+o=- 1443716955 1443716955 IN IP4 192.168.1.2
+s=Example H.265 Sender
+t=0 0
+m=video 30000 RTP/AVP 96
+c=IN IP4 224.1.1.1/64
+b=AS:20000
+a=ts-refclk:localmac=40-a3-6b-a0-2b-d2
+a=mediaclk:direct=0
+a=rtpmap:96 H265/90000
+a=fmtp:96 profile-id=1; level-id=123; width=1920; height=1080; exactframerate=60; sampling=YCbCr-4:2:0; depth=8; TP=2110TPW
+)";
+
     nmos::sdp_parameters parse(const std::string& test_sdp)
     {
         auto test_description = sdp::parse_session_description(test_sdp);
@@ -249,6 +264,67 @@ a=fmtp:96 profile-id=1; level-id=93; tx-mode=MRST
 )";
     auto receiver = nmos::make_receiver(U("receiver"), U("device"), nmos::transports::rtp, { U("eth0") }, nmos::formats::video, { nmos::media_types::video_H265 }, nmos::settings{});
     BST_REQUIRE_THROW(nmos::validate_video_H265_sdp_parameters(receiver.data, parse(test_sdp)), std::runtime_error);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////
+BST_TEST_CASE(testValidateVideoH265SdpParametersFrameRateAndSize)
+{
+    using web::json::value;
+    using web::json::value_of;
+
+    // 1920x1080 at 60 fps
+    const auto s = parse(test_sdp_frame_rate_and_size);
+
+    auto receiver = nmos::make_receiver(U("receiver"), U("device"), nmos::transports::rtp, { U("eth0") }, nmos::formats::video, { nmos::media_types::video_H265 }, nmos::settings{});
+    const auto validate = [&receiver](const value& constraint_set, const nmos::sdp_parameters& sdp_params)
+    {
+        receiver.data[nmos::fields::caps][nmos::fields::constraint_sets] = value_of({ constraint_set });
+        nmos::validate_video_H265_sdp_parameters(receiver.data, sdp_params);
+    };
+
+    // a 59.94 fps Receiver must reject 60 fps
+    BST_REQUIRE_THROW(validate(value_of({
+        { nmos::caps::format::grain_rate, nmos::make_caps_rational_constraint({ nmos::rational(60000, 1001) }) }
+    }), s), std::runtime_error);
+
+    // a Receiver that also takes 60 fps, e.g. with frame rate conversion, accepts it
+    BST_REQUIRE_NO_THROW(validate(value_of({
+        { nmos::caps::format::grain_rate, nmos::make_caps_rational_constraint({ nmos::rational(60000, 1001), nmos::rational(60, 1) }) }
+    }), s));
+
+    // a 1280x720 Receiver must reject 1920x1080
+    BST_REQUIRE_THROW(validate(value_of({
+        { nmos::caps::format::frame_width, nmos::make_caps_integer_constraint({ 1280 }) }
+    }), s), std::runtime_error);
+    BST_REQUIRE_THROW(validate(value_of({
+        { nmos::caps::format::frame_height, nmos::make_caps_integer_constraint({ 720 }) }
+    }), s), std::runtime_error);
+
+    // a 1920x1080 60 fps Receiver accepts it
+    BST_REQUIRE_NO_THROW(validate(value_of({
+        { nmos::caps::format::grain_rate, nmos::make_caps_rational_constraint({ nmos::rational(60, 1) }) },
+        { nmos::caps::format::frame_width, nmos::make_caps_integer_constraint({ 1920 }) },
+        { nmos::caps::format::frame_height, nmos::make_caps_integer_constraint({ 1080 }) }
+    }), s));
+
+    // the same constraints are not checked against an SDP without exactframerate, width and height
+    BST_REQUIRE_NO_THROW(validate(value_of({
+        { nmos::caps::format::grain_rate, nmos::make_caps_rational_constraint({ nmos::rational(60000, 1001) }) },
+        { nmos::caps::format::frame_width, nmos::make_caps_integer_constraint({ 1280 }) },
+        { nmos::caps::format::frame_height, nmos::make_caps_integer_constraint({ 720 }) }
+    }), parse(test_sdp_in_band)));
+
+    // constraint set matching uses the same constraints
+    BST_REQUIRE(!nmos::match_video_H265_sdp_parameters_constraint_sets(value_of({
+        value_of({
+            { nmos::caps::format::grain_rate, nmos::make_caps_rational_constraint({ nmos::rational(60000, 1001) }) }
+        })
+    }).as_array(), s));
+    BST_REQUIRE(nmos::match_video_H265_sdp_parameters_constraint_sets(value_of({
+        value_of({
+            { nmos::caps::format::grain_rate, nmos::make_caps_rational_constraint({ nmos::rational(60, 1) }) }
+        })
+    }).as_array(), s));
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////

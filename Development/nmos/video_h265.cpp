@@ -254,20 +254,40 @@ namespace nmos
     {
         const video_H265_parameters* get_h265(const format_parameters* format) { return get<video_H265_parameters>(format); }
 
+        // ST 2110-22 and IPMX add width, height and exactframerate to the RFC 7798 fmtp
+        // zero if the transport file does not have the parameter
+        uint32_t get_h265_fmtp_uint32(const sdp_parameters& sdp_params, const utility::string_t& name)
+        {
+            const auto found = details::find_fmtp(sdp_params.fmtp, name);
+            return sdp_params.fmtp.end() != found ? utility::istringstreamed<uint32_t>(found->second) : 0;
+        }
+
+        nmos::rational get_h265_exactframerate(const sdp_parameters& sdp_params)
+        {
+            const auto found = details::find_fmtp(sdp_params.fmtp, sdp::fields::exactframerate);
+            return sdp_params.fmtp.end() != found ? nmos::details::parse_exactframerate(found->second) : nmos::rational{};
+        }
+
         // NMOS Parameter Registers - Capabilities register
         // See https://specs.amwa.tv/nmos-parameter-registers/branches/main/capabilities/
         //
         // NB: unlike "video/jxsv", the RFC 7798 fmtp carries no sampling, depth, width, height,
-        // exactframerate, colorimetry, tcs or range, so the corresponding Receiver Capabilities
-        // cannot be checked against the transport file. They are deliberately absent from this map,
-        // so that nmos::details::validate_sdp_parameters ignores them, i.e. those constraints fail
-        // *open*. Do not add matchers for them that return false; that would reject valid streams.
+        // exactframerate, colorimetry, tcs or range. ST 2110-22 and IPMX add width, height and
+        // exactframerate, so the frame_width, frame_height and grain_rate Receiver Capabilities are
+        // checked when the transport file has those parameters, and pass when it does not, as for
+        // "video/jxsv". The other Receiver Capabilities are deliberately absent from this map, so that
+        // nmos::details::validate_sdp_parameters ignores them, i.e. those constraints fail *open*.
+        // Do not add matchers that return false when the transport file does not have the parameter;
+        // that would reject valid streams.
 #define CAPS_ARGS const sdp_parameters& sdp, const format_parameters& format, const web::json::value& con
         static const std::map<utility::string_t, std::function<bool(CAPS_ARGS)>> h265_constraints
         {
             { nmos::caps::format::media_type, [](CAPS_ARGS) { return nmos::match_string_constraint(get_media_type(sdp).name, con); } },
             { nmos::caps::format::profile, [](CAPS_ARGS) { auto h265 = get_h265(&format); return h265 && nmos::match_string_constraint(nmos::video_h265::parse_profile_tier_level(h265->ptl).first.name, con); } },
             { nmos::caps::format::level, [](CAPS_ARGS) { auto h265 = get_h265(&format); return h265 && nmos::match_string_constraint(nmos::video_h265::parse_profile_tier_level(h265->ptl).second.name, con); } },
+            { nmos::caps::format::grain_rate, [](CAPS_ARGS) { auto h265 = get_h265(&format); const auto exactframerate = get_h265_exactframerate(sdp); return h265 && (nmos::rational{} == exactframerate || nmos::match_rational_constraint(exactframerate, con)); } },
+            { nmos::caps::format::frame_width, [](CAPS_ARGS) { auto h265 = get_h265(&format); const auto width = get_h265_fmtp_uint32(sdp, sdp::fields::width); return h265 && (0 == width || nmos::match_integer_constraint(width, con)); } },
+            { nmos::caps::format::frame_height, [](CAPS_ARGS) { auto h265 = get_h265(&format); const auto height = get_h265_fmtp_uint32(sdp, sdp::fields::height); return h265 && (0 == height || nmos::match_integer_constraint(height, con)); } },
             { nmos::caps::transport::bit_rate, [](CAPS_ARGS) { auto h265 = get_h265(&format); return h265 && (0 == h265->bit_rate || nmos::match_integer_constraint(h265->bit_rate, con)); } },
             { nmos::caps::transport::packet_transmission_mode, [](CAPS_ARGS) { auto h265 = get_h265(&format); return h265 && nmos::match_string_constraint(nmos::get_video_H265_packet_transmission_mode(*h265).name, con); } },
             { nmos::caps::transport::parameter_sets_transport_mode, [](CAPS_ARGS) { auto h265 = get_h265(&format); return h265 && nmos::match_string_constraint(nmos::get_video_H265_parameter_sets_transport_mode(*h265).name, con); } }
